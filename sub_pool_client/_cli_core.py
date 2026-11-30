@@ -1020,17 +1020,17 @@ async def run_session(
                 )
                 signals: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
 
-                blocked_hits: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+                blocked_hits: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=1)
 
                 def _on_line(line: str) -> None:
                     if provider.account_blocked is not None:
                         try:
                             blocked = provider.account_blocked(line)
                         except Exception:  # noqa: BLE001
-                            blocked = False
+                            blocked = None
                         if blocked:
                             with suppress(asyncio.QueueFull):
-                                blocked_hits.put_nowait(line)
+                                blocked_hits.put_nowait((blocked, line))
                     if _auth_watch.looks_like_auth_failure(line):
                         slog.event("auth_signal", sample=_session_log.sample(line))
                         with suppress(asyncio.QueueFull):
@@ -1066,21 +1066,21 @@ async def run_session(
                     # report, and a swap moves us to a new lease anyway.
                     reported: set[str] = set()
                     while True:
-                        line = await blocked_hits.get()
+                        code, line = await blocked_hits.get()
                         lease_id = current["lease"]["lease_id"]
                         if lease_id in reported:
                             continue
                         reported.add(lease_id)
-                        slog.event("account_blocked", sample=_session_log.sample(line))
+                        slog.event("account_blocked", code=code,
+                                   sample=_session_log.sample(line))
                         try:
-                            await pool.report_error(
-                                lease_id, ACCOUNT_VERIFICATION_CODE,
-                                line.strip()[:500])
+                            await pool.report_error(lease_id, code, line.strip()[:500])
                         except Exception as e:  # noqa: BLE001
                             log.warning("blocked-account report failed: %s", e)
+                        why = ("verification required" if code == ACCOUNT_VERIFICATION_CODE
+                               else "its organization turned off subscription access")
                         await on_swap_needed({
-                            "reason": "upstream blocked the account "
-                                      "(verification required)"})
+                            "reason": f"upstream blocked the account ({why})"})
 
                 if provider.account_blocked is not None:
                     maintenance.append(asyncio.create_task(

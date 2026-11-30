@@ -154,11 +154,26 @@ _CLAUDE_VERIFICATION_MARKERS = (
     "can\u2019t receive replies from claude",
 )
 ACCOUNT_VERIFICATION_CODE = "AccountVerificationRequired"
+# The account's organization turned off Claude subscription access for Claude
+# Code ("Your organization has disabled Claude subscription access for Claude
+# Code"): every request 403s until an org admin turns it back on.
+ORG_OAUTH_DISABLED_CODE = "OrgOAuthDisabled"
+_CLAUDE_ORG_DISABLED_MARKERS = (
+    "has disabled claude subscription access",
+    "oauth authentication is currently not allowed for this organization",
+    "oauth_not_allowed_for_organization",
+)
 
 
-def _claude_needs_verification(line: str) -> bool:
+def _claude_account_blocked(line: str) -> str | None:
+    """The error code to report when this line says upstream has blocked the
+    account until someone acts; None otherwise."""
     low = line.lower()
-    return any(m in low for m in _CLAUDE_VERIFICATION_MARKERS)
+    if any(m in low for m in _CLAUDE_VERIFICATION_MARKERS):
+        return ACCOUNT_VERIFICATION_CODE
+    if any(m in low for m in _CLAUDE_ORG_DISABLED_MARKERS):
+        return ORG_OAUTH_DISABLED_CODE
+    return None
 
 
 def _seed_claude_home(home: Path) -> None:
@@ -291,12 +306,13 @@ class CliProvider:
     # gone wrong and logs what it found. None: not guarded.
     inspect_credentials: Callable[[Path, dict], dict] | None = None
     credential_problem: Callable[[dict], str | None] | None = None
-    # line of child output -> "upstream has blocked this account until its
-    # owner acts" (claude: Anthropic's verification check). On a match the
-    # session reports it (code ACCOUNT_VERIFICATION_CODE, once per lease) so
-    # the pool takes the account out of rotation, then swaps off it. Only
-    # seen when output is watched (see _auth_watch.should_watch).
-    account_blocked: Callable[[str], bool] | None = None
+    # line of child output -> the error code to report when it says "upstream
+    # has blocked this account until someone acts" (claude: Anthropic's
+    # verification check, or the org turning off subscription access), else
+    # None. On a match the session reports it (once per lease) so the pool
+    # takes the account out of rotation, then swaps off it. Only seen when
+    # output is watched (see _auth_watch.should_watch).
+    account_blocked: Callable[[str], str | None] | None = None
 
 
 CLAUDE = CliProvider(
@@ -317,7 +333,7 @@ CLAUDE = CliProvider(
     usage=_usage.ClaudeCliUsage,
     inspect_credentials=_cred_guard.inspect_claude_credentials,
     credential_problem=_cred_guard.claude_credential_problem,
-    account_blocked=_claude_needs_verification,
+    account_blocked=_claude_account_blocked,
 )
 
 
