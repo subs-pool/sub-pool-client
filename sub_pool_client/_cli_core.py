@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -25,7 +26,9 @@ import click
 import httpx
 
 from sub_pool_client._client_id import client_headers
-from sub_pool_client import _api_proxy, _auth_watch, _cred_guard, _session_log, _usage
+from sub_pool_client import (
+    _api_proxy, _auth_watch, _cred_guard, _mitm_proxy, _session_log, _usage,
+)
 from sub_pool_client._client_id import client_version
 from sub_pool_client._cli_provider import ACCOUNT_VERIFICATION_CODE, CliProvider
 from sub_pool_client._health_watcher import HealthWatcher
@@ -220,7 +223,7 @@ class Config:
 # Every sp-* CLI's section. Listing only claude and codex here meant [grok]
 # and [muse] were never read, and the next `--setup` rewrote the file without
 # them.
-_PROVIDER_SECTIONS = ("claude", "codex", "grok", "muse")
+_PROVIDER_SECTIONS = ("claude", "codex", "grok", "muse", "antigravity")
 
 
 def _toml_str(s: str) -> str:
@@ -482,6 +485,52 @@ def setup_session_dir(
         os.symlink(entry.resolve(), target)
 
 
+def build_home_overlay(root: Path, real_home: Path, subpath: tuple[str, ...]) -> Path:
+    """Lay out `root` as a stand-in HOME (see CliProvider.home_overlay):
+    each level along `subpath` symlinks every entry of the real directory
+    except the next step, which is a real directory. Returns the last one."""
+    cur, real = root, real_home
+    for part in subpath:
+        if real.is_dir():
+            for entry in real.iterdir():
+                if entry.name != part:
+                    os.symlink(entry, cur / entry.name)
+        cur = cur / part
+        cur.mkdir(mode=0o700)
+        real = real / part
+    return cur
+
+
+def commit_home_overlay(
+    root: Path, real_home: Path, subpath: tuple[str, ...], since: float,
+) -> None:
+    """Hand what the child left in the overlay back to the real HOME.
+
+    Writes through a symlink already landed there. What's left: entries it
+    created (moved over when the real HOME has no such name) and files it
+    replaced rather than edited in place, e.g. by an atomic rename, which
+    turns our symlink into a regular file (copied over when changed during
+    the session). Best-effort, like `commit_session_to_home`.
+    """
+    cur, real = root, real_home
+    for part in subpath:
+        if not cur.is_dir():
+            return
+        for entry in cur.iterdir():
+            if entry.name == part or entry.is_symlink():
+                continue
+            dst = real / entry.name
+            try:
+                if not dst.exists() and not dst.is_symlink():
+                    shutil.move(str(entry), str(dst))
+                elif (entry.is_file() and dst.is_file()
+                        and entry.stat().st_mtime >= since):
+                    shutil.copy2(entry, dst)
+            except Exception:  # noqa: BLE001
+                pass
+        cur, real = cur / part, real / part
+
+
 # ============================================================ pool I/O
 
 
@@ -564,6 +613,19 @@ class PoolHTTP:
                 "POST", f"/credentials/lease/{lease_id}/report-error",
                 json={"code": code, "message": message},
             )
+
+    async def quota_check(self, lease_id: str, model: str) -> bool:
+        """Have the pool re-read this lease's account quota after an upstream
+        429; True if it can still serve `model` (the 429 was a short rate
+        limit). A pool that predates QuotaCheck treats the report as a rate
+        limit and cools the account, which answers False — also right."""
+        r = await self._send(
+            "POST", f"/credentials/lease/{lease_id}/report-error",
+            json={"code": "QuotaCheck", "message": "upstream 429",
+                  "model": model or ""},
+        )
+        r.raise_for_status()
+        return bool(r.json().get("usable", False))
 
 
 # ============================================================ session main
@@ -718,6 +780,22 @@ async def run_session(
     # would need a re-lease to act on it anyway).
     required_model = model_from_args(prompt_args)
 
+    # A MITM provider's traffic leaves through the user's own proxy, if they
+    # had one. Checked before leasing: the CLI behind it would only say "EOF".
+    upstream: str | None = None
+    if provider.mitm is not None:
+        if os.name == "nt":
+            click.echo(f"[sp-{provider.name}] not supported on Windows yet", err=True)
+            return 2
+        upstream = _mitm_proxy.upstream_from_env(dict(os.environ))
+        if upstream is not None:
+            try:
+                _mitm_proxy.check_upstream(upstream)
+                await _mitm_proxy.probe_upstream(upstream)
+            except _mitm_proxy.UpstreamError as e:
+                click.echo(f"[sp-{provider.name}] {e}", err=True)
+                return 2
+
     pool = PoolHTTP(cfg, kind=f"sp-{provider.name}")
     slog_holder: dict = {}
     slog = _session_log.SessionLog(
@@ -764,12 +842,32 @@ async def run_session(
             log.info("leased %s (lease_id=%s)",
                      lease.get("account"), lease.get("lease_id"))
 
+        # A MITM provider's CLI gets a per-session placeholder instead of the
+        # token; every credential write (this one, refreshes, swaps) writes
+        # that placeholder, and the proxy puts the real token on the wire.
+        placeholder = ""
+        if provider.mitm is not None:
+            placeholder = _mitm_proxy.new_placeholder()
+            _write_ph = provider.mitm.write_placeholder
+            provider = replace(
+                provider,
+                write_credentials=lambda path, lease: _write_ph(path, lease, placeholder),
+            )
+
         # Per-session temp config dir. Holds ONLY the per-session
         # credentials; everything else lives in `home_dir` via symlinks
         # set up by `setup_session_dir`. The session_dir is rmtree'd on
-        # exit; symlink targets in `home_dir` persist.
-        session_dir = Path(tempfile.mkdtemp(prefix=f"sp-{provider.name}-"))
+        # exit; symlink targets in `home_dir` persist. With a HOME overlay,
+        # `session_root` is the stand-in HOME and `session_dir` sits inside.
+        session_root = Path(tempfile.mkdtemp(prefix=f"sp-{provider.name}-"))
+        session_dir = session_root
+        real_home = Path.home()
+        overlay_since = time.time()
+        ca_dir: Path | None = None
         try:
+            if provider.home_overlay:
+                session_dir = build_home_overlay(
+                    session_root, real_home, provider.home_overlay)
             setup_session_dir(home_dir, session_dir, provider)
             provider.write_credentials(
                 session_dir / provider.cred_filename, lease,
@@ -777,7 +875,7 @@ async def run_session(
 
             env = without_pool_env(os.environ)
             if provider.config_dir_env is not None:
-                env[provider.config_dir_env] = str(session_dir)
+                env[provider.config_dir_env] = str(session_root)
             for k in provider.bypass_env_vars:
                 env.pop(k, None)
             # A CLI whose credential is fixed in its env gets a loopback
@@ -807,8 +905,47 @@ async def run_session(
                 child_args = (*spec.args_for(origin), *child_args)
                 if verbose:
                     log.info("api proxy on %s", origin)
-            # Can a swap reach the running child? Through the proxy, yes.
-            live_swap = provider.live_swap or proxy is not None
+            mitm: "_mitm_proxy.MitmProxy | None" = None
+            if provider.mitm is not None:
+                async def _mitm_refresh(lease_id: str) -> None:
+                    await swap_ready.wait()
+                    if current["lease"]["lease_id"] == lease_id:
+                        await _refresh_now()
+
+                async def _mitm_quota(lease_id: str, model: str) -> bool:
+                    usable = await pool.quota_check(lease_id, model)
+                    slog.event("quota_check", model=model or None, usable=usable)
+                    return usable
+
+                async def _mitm_report(lease_id: str, code: str, message: str) -> None:
+                    await pool.report_error(lease_id, code, message)
+
+                async def _mitm_swap(lease_id: str, reason: str, model: str) -> None:
+                    await swap_ready.wait()
+                    async with swap_lock:
+                        if current["lease"]["lease_id"] != lease_id:
+                            return  # a concurrent request already moved us
+                        await _do_swap({"reason": reason}, model=model or None)
+
+                ca_dir = _mitm_proxy.new_workdir()
+                mitm = _mitm_proxy.MitmProxy(
+                    current, ca=_mitm_proxy.SessionCA(ca_dir),
+                    placeholder=placeholder, refresh=_mitm_refresh,
+                    quota_check=_mitm_quota, report=_mitm_report,
+                    swap_from=_mitm_swap, upstream=upstream,
+                )
+                proxy_url = await mitm.start()
+                env.update(provider.mitm.env_for(proxy_url, str(mitm.ca.cert_path)))
+                no_proxy = _mitm_proxy.without_intercepted(
+                    env.get("NO_PROXY") or env.get("no_proxy") or "")
+                for k in ("NO_PROXY", "no_proxy"):
+                    if k in env:
+                        env[k] = no_proxy
+                if verbose:
+                    log.info("https proxy on %s%s", proxy_url,
+                             " (via your proxy)" if upstream else "")
+            # Can a swap reach the running child? Through a proxy, yes.
+            live_swap = provider.live_swap or proxy is not None or mitm is not None
 
             # After the bypass strip, so a credential the lease supplies by
             # env isn't immediately removed again.
@@ -835,6 +972,8 @@ async def run_session(
             except BaseException:
                 if proxy is not None:
                     await proxy.aclose()
+                if mitm is not None:
+                    await mitm.aclose()
                 raise
             meter = _start_usage(provider, prompt_args, session_dir=session_dir,
                                  pid=proc.pid, started_at=started_at)
@@ -895,13 +1034,15 @@ async def run_session(
                         return
                     await _do_swap(health)
 
-            async def _do_swap(health: dict) -> None:
+            async def _do_swap(health: dict, model: str | None = None) -> None:
                 old_account = current["lease"].get("account")
                 try:
                     new = await swap_credentials(
                         pool, current, session_dir, provider,
                         account=chosen_account,
-                        required_model=required_model,
+                        # The failing request's own model when the proxy
+                        # knows it (agy can switch models mid-session).
+                        required_model=model or required_model,
                     )
                     # swap_credentials already advanced current["lease"]
                     # (incl. token_expires_at) in its sync block; wake the
@@ -1200,10 +1341,19 @@ async def run_session(
                 if proxy is not None:
                     with suppress(Exception):
                         await proxy.aclose()
+                if mitm is not None:
+                    with suppress(Exception):
+                        await mitm.aclose()
         finally:
             with suppress(Exception):
                 commit_session_to_home(session_dir, home_dir, provider)
-            shutil.rmtree(session_dir, ignore_errors=True)
+            if provider.home_overlay:
+                with suppress(Exception):
+                    commit_home_overlay(session_root, real_home,
+                                        provider.home_overlay, overlay_since)
+            shutil.rmtree(session_root, ignore_errors=True)
+            if ca_dir is not None:
+                shutil.rmtree(ca_dir, ignore_errors=True)
         # A child killed by signal N reports -N; exit as a shell would (128+N),
         # not sys.exit(-N) → 256-N, which reads as an ordinary failure.
         return 128 - exit_code if exit_code < 0 else exit_code

@@ -1,4 +1,5 @@
-"""Per-provider knobs for the sp-claude / sp-codex / sp-grok / sp-muse CLIs.
+"""Per-provider knobs for the sp-claude / sp-codex / sp-grok / sp-muse /
+sp-antigravity CLIs.
 
 The lease loop in `_cli_core` is provider-agnostic — same lease /
 refresh / release flow regardless of which upstream CLI gets spawned.
@@ -11,6 +12,7 @@ needs to change.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 from dataclasses import dataclass
@@ -237,6 +239,62 @@ class ApiProxySpec:
     quota_exhausted: Callable[[int, bytes], bool]
 
 
+def _antigravity_needs_proxy(path: Path, lease: dict) -> None:
+    """agy only ever gets a placeholder (see `_write_agy_placeholder`); the
+    session swaps this writer for one bound to its proxy's placeholder."""
+    del path, lease
+    raise RuntimeError("sp-antigravity writes its token file through the proxy")
+
+
+# How far ahead the placeholder claims to expire. agy refreshes ~5 min before
+# expiry and, with no refresh_token, would then drop the session — so it must
+# never get close. Verified on agy 1.5.21 (Linux and macOS) with +30 days.
+_AGY_PLACEHOLDER_LIFE = datetime.timedelta(days=30)
+
+
+def _write_agy_placeholder(path: Path, lease: dict, placeholder: str) -> None:
+    """agy's file-storage token (`antigravity-oauth-token`), holding the
+    session's placeholder instead of a real token. The proxy puts the real
+    one on the wire; this file never sees it."""
+    auth = (lease.get("credentials") or {}).get("auth_json") or {}
+    expiry = datetime.datetime.now(datetime.timezone.utc) + _AGY_PLACEHOLDER_LIFE
+    _atomic_write_json(path, {
+        "token": {
+            "access_token": placeholder,
+            "token_type": "Bearer",
+            "refresh_token": "",
+            "expiry": expiry.strftime("%Y-%m-%dT%H:%M:%S.000000000Z"),
+            "expires_in": int(_AGY_PLACEHOLDER_LIFE.total_seconds()),
+        },
+        "auth_method": "consumer",
+        "id_token_email": auth.get("email") or "",
+    })
+
+
+def _agy_env(proxy_url: str, ca_path: str) -> dict[str, str]:
+    return {
+        "HTTPS_PROXY": proxy_url,
+        "https_proxy": proxy_url,
+        "AGY_CA_CERT": ca_path,
+        # File storage even where agy would use the OS keyring (macOS
+        # Keychain, a desktop Linux secret service): the placeholder file is
+        # the only credential it may see, and the user's own agy login in
+        # the keyring stays untouched.
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+    }
+
+
+@dataclass(frozen=True)
+class MitmSpec:
+    """Run the CLI behind `_mitm_proxy.MitmProxy`: it gets a placeholder
+    token and an HTTPS proxy that puts the leased token on the wire."""
+
+    # (token file, lease, placeholder) -> write the file the CLI reads
+    write_placeholder: Callable[[Path, dict, str], None]
+    # (proxy url, CA cert path) -> env for the child
+    env_for: Callable[[str, str], dict[str, str]]
+
+
 @dataclass(frozen=True)
 class CliProvider:
     name: str
@@ -313,6 +371,16 @@ class CliProvider:
     # takes the account out of rotation, then swaps off it. Only seen when
     # output is watched (see _auth_watch.should_watch).
     account_blocked: Callable[[str], str | None] | None = None
+    # When set, `config_dir_env` is HOME and points at an overlay of the
+    # user's real HOME: every entry is a symlink to the real one except along
+    # this path, whose last directory is the provider's per-session config
+    # dir (laid out from `home_subdir` like any other). For a CLI with no way
+    # to move its config dir but HOME. What the child creates in the overlay
+    # is moved back to the real HOME at exit.
+    home_overlay: tuple[str, ...] = ()
+    # Put the CLI behind a local MITM proxy (see MitmSpec). Makes the
+    # session swappable like `api_proxy` does.
+    mitm: MitmSpec | None = None
 
 
 CLAUDE = CliProvider(
@@ -407,7 +475,26 @@ MUSE = CliProvider(
 )
 
 
-_PROVIDERS = {p.name: p for p in (CLAUDE, CODEX, GROK, MUSE)}
+ANTIGRAVITY = CliProvider(
+    name="antigravity",
+    default_bin="agy",
+    # agy has no config-dir option; its state lives in
+    # ~/.gemini/antigravity-cli, so the session moves HOME instead (an
+    # overlay of the real one — see `home_overlay`).
+    config_dir_env="HOME",
+    home_overlay=(".gemini", "antigravity-cli"),
+    cred_filename="antigravity-oauth-token",
+    cred_skip_prefixes=("antigravity-oauth-token",),
+    home_subdir="antigravity-home",
+    # Ways agy could pick a credential or a CA other than the session's.
+    bypass_env_vars=("AGY_ADC_AUTH", "AGY_ACCOUNT", "AGY_CA_CERT"),
+    lease_body_extras={"provider": "antigravity"},
+    write_credentials=_antigravity_needs_proxy,
+    mitm=MitmSpec(write_placeholder=_write_agy_placeholder, env_for=_agy_env),
+)
+
+
+_PROVIDERS = {p.name: p for p in (CLAUDE, CODEX, GROK, MUSE, ANTIGRAVITY)}
 
 
 def get_provider(name: str) -> CliProvider:
