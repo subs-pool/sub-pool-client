@@ -1,4 +1,5 @@
-"""sp-antigravity — run Google's `agy` (Antigravity CLI) on a leased account.
+"""sp-antigravity (alias sp-agy) — run Google's `agy` (Antigravity CLI) on a
+leased account.
 
     sp-antigravity                     # interactive, equivalent to bare `agy`
     sp-antigravity -p "fix the bug"    # arguments pass straight through to agy
