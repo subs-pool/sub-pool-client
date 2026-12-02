@@ -139,9 +139,11 @@ class SessionLog:
 
     def start(self, *, client_version: str, bin_path: str, args: tuple[str, ...],
               interactive: bool, watch_output: bool, others: int,
-              stripped_env: list[str]) -> None:
+              stripped_env: list[str], cwd: str | None = None) -> None:
         self.event(
             "session_start",
+            # Lets `sp-sessions` tie a collected transcript to its leases.
+            cwd=cwd,
             client_version=client_version,
             platform=f"{platform.system()} {platform.release()} {platform.machine()}",
             python=platform.python_version(),

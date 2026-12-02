@@ -27,7 +27,7 @@ import httpx
 
 from sub_pool_client._client_id import client_headers
 from sub_pool_client import (
-    _api_proxy, _auth_watch, _cred_guard, _mitm_proxy, _session_log, _usage,
+    _api_proxy, _auth_watch, _cred_guard, _mitm_proxy, _session_log, _sessions, _usage,
 )
 from sub_pool_client._client_id import client_version
 from sub_pool_client._cli_provider import ACCOUNT_VERIFICATION_CODE, CliProvider
@@ -816,7 +816,9 @@ async def run_session(
         others=_session_log.other_sessions(provider.name),
         stripped_env=sorted(k for k in (*provider.bypass_env_vars, *POOL_ENV_VARS)
                             if k in os.environ),
+        cwd=_cwd(),
     )
+    _sessions_on_start(provider.name)
     # Set once we hold a lease. The outer finally releases whatever it points
     # at by then (a swap may have advanced it), however the session ends —
     # including a failure before the child ever starts (e.g. a missing binary).
@@ -1373,6 +1375,31 @@ async def run_session(
                 k: usage.get(k) for k in ("input_tokens", "output_tokens", "model")})
         await pool.aclose()
         _session_log.CURRENT.reset(slog_token)
+        if provider.name in _COLLECTED:
+            _sessions.trigger_background_sync()
+
+
+# Providers whose sessions `sp-sessions` collects (when the person opted in).
+_COLLECTED = ("claude", "codex")
+
+
+def _cwd() -> str | None:
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
+def _sessions_on_start(provider: str) -> None:
+    """With collection on, snapshot the repo before the CLI touches it (the
+    session's start state; see _sessions.record_wrapper_start). Best-effort."""
+    if provider not in _COLLECTED or _sessions.sandbox_reason() is not None:
+        return
+    try:
+        if _sessions.State.load().enabled and (cwd := _cwd()):
+            _sessions.record_wrapper_start(cwd, provider)
+    except Exception as e:  # noqa: BLE001
+        log.debug("session start snapshot skipped: %s", e)
 
 
 def _start_usage(

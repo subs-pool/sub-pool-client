@@ -1,0 +1,430 @@
+"""sp-sessions — share your local Claude Code / Codex sessions with the pool.
+
+    sp-sessions enable          opt in (shows what is collected first)
+    sp-sessions disable         stop; nothing more is sent
+    sp-sessions status          what each recent session will do, and why
+    sp-sessions sync            upload what's due now (--dry-run to preview)
+    sp-sessions pending         sessions that wait for you to choose
+    sp-sessions upload ID…      upload them (or --project PATH for a directory)
+    sp-sessions skip ID…        never upload them
+    sp-sessions delete ID…      remove them from the pool
+
+Company-repo sessions go up on their own (hourly, and after each sp-*
+session); everything else only when you pick it. Exclude directories in
+~/.sub-pool/cli.toml:
+
+    [sessions]
+    exclude = ["~/personal/*", "~/Documents/private"]
+
+or drop a `.sp-no-collect` file at a repo's root.
+"""
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import click
+import httpx
+
+from sub_pool_client import _sessions as S
+
+NOTICE = """\
+Session collection — what turning it on means / 开启收集意味着什么
+
+  What:  the full transcripts of your Claude Code and Codex sessions on this
+         machine (prompts, the agent's replies, tool calls and their output,
+         subagents), plus the git state of the repo at start and end
+         (remote, commit, uncommitted diff, names of untracked files).
+  收什么：本机 Claude Code / Codex 会话的完整原文（你的输入、回复、工具调用和
+         输出、subagent），以及仓库开始和结束时的状态（remote、commit、未提交的
+         diff、未跟踪文件的文件名）。
+
+  When:  sessions in company repos ({patterns}) are uploaded automatically
+         once they've been idle 30 minutes. Anything else stays here until
+         you choose it with `sp-sessions upload`.
+  何时传：公司仓库的会话在闲置 30 分钟后自动上传；其他会话只在你用
+         `sp-sessions upload` 选中时上传。
+
+  Kept:  permanently. Secrets in well-known formats (API keys, tokens,
+         private keys) are replaced before upload; anything else you pasted
+         is uploaded as is. You can delete your own sessions any time.
+  保存：永久。常见格式的密钥（API key、token、私钥）上传前会被替换；其他你贴进
+         去的内容会原样上传。你随时可以删除自己的会话。
+
+  Who:   the list (repo, size, who sent it) is visible to pool admins; the
+         content only to the people the pool owner grants, and every read is
+         logged.
+  谁能看：列表（仓库、大小、上传人）池子管理员都能看；原文只有池子 owner 授权的
+         人能看，每次查看都有记录。
+
+  Off:   `sp-sessions disable` at any time; a `.sp-no-collect` file in a repo,
+         or `exclude` in ~/.sub-pool/cli.toml, keeps a directory out.
+  关闭：随时运行 `sp-sessions disable`；仓库里放 `.sp-no-collect`，或在
+         ~/.sub-pool/cli.toml 里写 exclude，可以排除目录。
+"""
+
+
+def _die(msg: str, code: int = 1):
+    click.echo(f"[sp-sessions] {msg}", err=True)
+    sys.exit(code)
+
+
+def _guard_sandbox() -> None:
+    why = S.sandbox_reason()
+    if why:
+        _die(f"not collecting in {why}.", 0)
+
+
+def _pool():
+    from sub_pool_client._cli_core import Config
+    cfg = Config.load()
+    if cfg is None:
+        _die("no pool config — run `sp-claude --setup` first.", 2)
+    return cfg
+
+
+def _client(cfg) -> httpx.Client:
+    from sub_pool_client._client_id import client_headers
+    return httpx.Client(base_url=cfg.pool_url, timeout=httpx.Timeout(300.0, connect=15.0),
+                        headers={"Authorization": f"Bearer {cfg.api_key}",
+                                 **client_headers("sp-sessions")})
+
+
+def _policy(c: httpx.Client) -> dict:
+    try:
+        r = c.get("/transcripts/policy")
+    except httpx.HTTPError as e:
+        _die(f"pool unreachable: {e}", 3)
+    if r.status_code == 404:
+        _die("this pool doesn't collect sessions (server too old).", 3)
+    if r.status_code in (401, 403):
+        _die(f"the pool refused the API key ({r.status_code}).", 3)
+    r.raise_for_status()
+    return r.json()
+
+
+def _sessions(st: S.State) -> list[S.Session]:
+    found = [S.parse(s, st.parsed) for s in S.discover()]
+    live = {str(s.path) for s in found}
+    for k in [k for k in st.parsed if k not in live]:
+        del st.parsed[k]
+    return sorted(found, key=lambda s: s.last_write(), reverse=True)
+
+
+def _when(ts: float | None) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "—"
+
+
+def _size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n} B"
+
+
+def _upload(c: httpx.Client, s: S.Session, kind: str, repo, max_bytes: int,
+            st: S.State, *, dry_run: bool = False) -> tuple[bool, str]:
+    """Build and send one bundle; record it in `st`. (ok, message)."""
+    work = Path(tempfile.mkdtemp(prefix="sp-sessions-"))
+    try:
+        b = S.build_bundle(s, kind, repo, work)
+        hits = sum(b.redactions.values())
+        note = f"{_size(b.size)}, {hits} redaction(s)"
+        if max_bytes and b.size > max_bytes:
+            return False, f"too large ({_size(b.size)} compressed, limit {_size(max_bytes)})"
+        if dry_run:
+            return True, f"would upload ({note})"
+        with open(b.path, "rb") as f:
+            r = c.post("/transcripts", content=f.read(),
+                       headers={"Content-Type": "application/gzip"})
+        if r.status_code != 201:
+            detail = r.text[:200]
+            try:
+                detail = r.json().get("detail", detail)
+            except ValueError:
+                pass
+            return False, f"refused ({r.status_code}): {detail}"
+        res = r.json()
+        st.uploaded[s.key] = {"fp": s.fingerprint(), "kind": kind,
+                              "version": res.get("version"), "at": time.time()}
+        st.skipped.pop(s.key, None)
+        return True, f"uploaded v{res.get('version')}" + (
+            " (already there)" if res.get("duplicate") else "") + f" — {note}"
+    except httpx.HTTPError as e:
+        return False, f"upload failed: {e}"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _resolve(ids: tuple[str, ...], sessions: list[S.Session]) -> list[S.Session]:
+    out = []
+    for i in ids:
+        hits = [s for s in sessions if s.session_id.startswith(i)]
+        if not hits:
+            _die(f"no session matches {i!r}", 2)
+        if len(hits) > 1 and not any(s.session_id == i for s in hits):
+            _die(f"{i!r} matches {len(hits)} sessions; give more of the id", 2)
+        out.append(next((s for s in hits if s.session_id == i), hits[0]))
+    return out
+
+
+@click.group(help=__doc__.split("\n\n", 1)[0])
+def main() -> None:
+    pass
+
+
+@main.command(help="Opt in: show what is collected, then start.")
+@click.option("--yes", is_flag=True, help="Agree without the prompt.")
+def enable(yes: bool) -> None:
+    _guard_sandbox()
+    cfg = _pool()
+    with _client(cfg) as c:
+        pol = _policy(c)
+    if not pol.get("enabled"):
+        _die("session collection is off on this pool.", 3)
+    patterns = ", ".join(pol.get("auto_remotes") or []) or "none configured"
+    click.echo(NOTICE.format(patterns=patterns))
+    if not yes and not click.confirm("Turn on session collection? / 开启收集？", default=False):
+        _die("not enabled.", 1)
+    st = S.State.load()
+    st.enabled, st.enabled_at, st.consent_version = True, time.time(), S.CONSENT_VERSION
+    st.save()
+    problems = []
+    try:
+        where = S.install_schedule()
+    except Exception as e:  # noqa: BLE001
+        where = None
+        problems.append(f"hourly sync not scheduled: {e}")
+    try:
+        S.install_hooks()
+    except Exception as e:  # noqa: BLE001
+        problems.append(f"Claude Code hooks not installed: {e}")
+    click.echo(f"Enabled. Hourly sync: {where or 'not scheduled'}. "
+               "Sessions from before now are listed by `sp-sessions pending`, "
+               "never sent on their own.")
+    for p in problems:
+        click.echo(f"[sp-sessions] {p}", err=True)
+
+
+@main.command(help="Stop collecting; nothing more is sent.")
+def disable() -> None:
+    st = S.State.load()
+    st.enabled = False
+    st.save()
+    S.remove_schedule()
+    S.remove_hooks()
+    click.echo("Disabled. Already uploaded sessions stay on the pool "
+               "(`sp-sessions delete ID` removes yours).")
+
+
+def _rules() -> list[str]:
+    r = S.user_config().get("exclude") or []
+    return [str(x) for x in r] if isinstance(r, list) else []
+
+
+@main.command(help="What each recent session will do, and why.")
+@click.option("--all", "show_all", is_flag=True, help="Every session, not just the last 30.")
+def status(show_all: bool) -> None:
+    st = S.State.load()
+    sandbox = S.sandbox_reason()
+    click.echo(f"collection   {'on' if st.enabled else 'off'}"
+               + (f" since {_when(st.enabled_at)}" if st.enabled else "")
+               + (f" — but not here ({sandbox})" if sandbox else ""))
+    click.echo(f"last sync    {_when(st.last_sync)}")
+    click.echo(f"schedule     {'installed' if S.schedule_installed() else 'not installed'}")
+    click.echo(f"claude hooks {'installed' if S.hooks_installed() else 'not installed'}")
+    patterns: list[str] = []
+    cfg = None
+    from sub_pool_client._cli_core import Config
+    cfg = Config.load()
+    if cfg is not None:
+        try:
+            with _client(cfg) as c:
+                patterns = c.get("/transcripts/policy").json().get("auto_remotes") or []
+        except Exception:  # noqa: BLE001
+            click.echo("pool         unreachable — company repos can't be told apart", err=True)
+    sessions = _sessions(st)
+    st.save()
+    rules = _rules()
+    shown = sessions if show_all else sessions[:30]
+    click.echo("")
+    for s in shown:
+        d = S.decide(s, st, patterns, rules)
+        click.echo(f"{s.short}  {s.source:9}  {_when(s.last_write())}  {d.action:9}  "
+                   f"{(s.cwd or '—')[-48:]}\n          {d.reason}")
+    if len(sessions) > len(shown):
+        click.echo(f"\n… {len(sessions) - len(shown)} more (--all)")
+
+
+@main.command(help="Upload what's due now.")
+@click.option("--dry-run", is_flag=True, help="Show what would go, send nothing.")
+@click.option("--quiet", is_flag=True, help="Print only problems (for the scheduler).")
+def sync(dry_run: bool, quiet: bool) -> None:
+    if S.sandbox_reason():
+        return
+    st = S.State.load()
+    if not st.enabled:
+        if not quiet:
+            click.echo("collection is off — `sp-sessions enable` first.")
+        return
+    with S.sync_lock() as got:
+        if not got:
+            if not quiet:
+                click.echo("another sync is running.")
+            return
+        cfg = _pool()
+        if not dry_run and S.hooks_installed():
+            # Re-point the Claude Code hooks at this sp-sessions: an upgrade
+            # or a new venv moves the executable, and a stale path would
+            # silently stop recording repo state.
+            try:
+                S.install_hooks()
+            except Exception:  # noqa: BLE001
+                pass
+        with _client(cfg) as c:
+            pol = _policy(c)
+            if not pol.get("enabled"):
+                if not quiet:
+                    click.echo("collection is off on the pool; nothing sent.")
+                return
+            st = S.State.load()
+            sessions = _sessions(st)
+            rules = _rules()
+            sent = failed = 0
+            for s in sessions:
+                d = S.decide(s, st, pol.get("auto_remotes") or [], rules)
+                if d.action != S.AUTO:
+                    continue
+                ok, msg = _upload(c, s, "auto", d.repo, int(pol.get("max_bytes") or 0), st,
+                                  dry_run=dry_run)
+                if ok:
+                    sent += 1
+                    if not dry_run:
+                        st.save()
+                else:
+                    failed += 1
+                if not quiet or not ok:
+                    click.echo(f"{s.short} {s.source} {(s.cwd or '')[-40:]}: {msg}",
+                               err=not ok)
+            if not dry_run:
+                st.last_sync = time.time()
+                S.prune_repo_state({s.session_id for s in sessions})
+                st.save()
+            if not quiet:
+                pending = sum(1 for s in sessions
+                              if S.decide(s, st, pol.get("auto_remotes") or [], rules).action
+                              == S.PENDING)
+                click.echo(f"{'would send' if dry_run else 'sent'} {sent}, failed {failed}; "
+                           f"{pending} waiting for you (`sp-sessions pending`).")
+
+
+@main.command(help="Sessions that wait for you to upload or skip.")
+def pending() -> None:
+    st = S.State.load()
+    patterns: list[str] = []
+    cfg = _pool()
+    with _client(cfg) as c:
+        patterns = _policy(c).get("auto_remotes") or []
+    sessions = _sessions(st)
+    st.save()
+    rows = [(s, S.decide(s, st, patterns, _rules())) for s in sessions]
+    rows = [(s, d) for s, d in rows if d.action == S.PENDING]
+    if not rows:
+        click.echo("Nothing waiting.")
+        return
+    for s, d in rows:
+        click.echo(f"{s.short}  {s.source:9}  {_when(s.last_write())}  {_size(s.size):>8}  "
+                   f"{s.message_count:>4} msgs  {(s.cwd or '—')[-48:]}\n          {d.reason}")
+    click.echo("\nUpload: sp-sessions upload ID… (or --project PATH);  skip: sp-sessions skip ID…")
+
+
+@main.command(help="Upload sessions you choose (shown first).")
+@click.argument("ids", nargs=-1)
+@click.option("--project", type=click.Path(file_okay=False), default=None,
+              help="Every finished session whose directory is in PATH.")
+@click.option("--yes", is_flag=True, help="Skip the confirmation.")
+def upload(ids: tuple[str, ...], project: str | None, yes: bool) -> None:
+    _guard_sandbox()
+    st = S.State.load()
+    if not ids and not project:
+        _die("name sessions (IDs from `sp-sessions pending`) or --project PATH", 2)
+    sessions = _sessions(st)
+    chosen = _resolve(ids, sessions) if ids else []
+    if project:
+        root = str(Path(project).expanduser().resolve())
+        chosen += [s for s in sessions if s.cwd and (s.cwd == root or s.cwd.startswith(root + "/"))
+                   and time.time() - s.last_write() >= S.QUIET_S and s not in chosen]
+    if not chosen:
+        _die("no finished sessions there.", 1)
+    for s in chosen:
+        click.echo(f"{s.short}  {s.source:9}  {_when(s.last_write())}  {_size(s.size):>8}  "
+                   f"{(s.cwd or '—')[-48:]}")
+    if not yes and not click.confirm(
+            f"Upload these {len(chosen)} session(s)? They are kept permanently.", default=False):
+        _die("nothing uploaded.", 1)
+    cfg = _pool()
+    failed = 0
+    with _client(cfg) as c:
+        pol = _policy(c)
+        if not pol.get("enabled"):
+            _die("session collection is off on this pool.", 3)
+        for s in chosen:
+            repo = S.repo_info(s.cwd) if s.cwd else None
+            ok, msg = _upload(c, s, "manual", repo, int(pol.get("max_bytes") or 0), st)
+            failed += not ok
+            click.echo(f"{s.short}: {msg}", err=not ok)
+            if ok:
+                st.save()
+    sys.exit(1 if failed else 0)
+
+
+@main.command(help="Never upload these sessions.")
+@click.argument("ids", nargs=-1, required=True)
+def skip(ids: tuple[str, ...]) -> None:
+    st = S.State.load()
+    for s in _resolve(ids, _sessions(st)):
+        st.skipped[s.key] = time.time()
+        click.echo(f"{s.short}: skipped")
+    st.save()
+
+
+@main.command(help="Remove your sessions from the pool (every version).")
+@click.argument("ids", nargs=-1, required=True)
+@click.option("--yes", is_flag=True, help="Skip the confirmation.")
+def delete(ids: tuple[str, ...], yes: bool) -> None:
+    st = S.State.load()
+    chosen = _resolve(ids, _sessions(st))
+    if not yes and not click.confirm(
+            f"Delete {len(chosen)} session(s) from the pool? This can't be undone.", default=False):
+        _die("nothing deleted.", 1)
+    cfg = _pool()
+    with _client(cfg) as c:
+        for s in chosen:
+            r = c.delete(f"/transcripts/{s.provider}/{s.session_id}")
+            if r.status_code == 200:
+                click.echo(f"{s.short}: deleted {r.json().get('deleted')} version(s)")
+            elif r.status_code == 404:
+                click.echo(f"{s.short}: not on the pool (or not yours)")
+            else:
+                click.echo(f"{s.short}: failed ({r.status_code})", err=True)
+            st.uploaded.pop(s.key, None)
+            st.skipped[s.key] = time.time()
+    st.save()
+
+
+@main.command(hidden=True)
+@click.argument("which", type=click.Choice(["start", "end"]))
+def hook(which: str) -> None:
+    """Claude Code SessionStart / SessionEnd hook. Silent, always exits 0."""
+    try:
+        S.run_hook(which, sys.stdin.read() if not sys.stdin.isatty() else "")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -10,6 +10,9 @@ from pathlib import Path
 
 VENV = "/opt/subpool-client-venv"
 URL_ENV, KEY_ENV = "SUB_POOL_URL", "SUB_POOL_KEY"
+# Marks a Harbor sandbox. The session collector (`sp-sessions`) exits when it
+# sees it: rollouts are never collected as people's sessions.
+HARBOR_ENV = "SUB_POOL_HARBOR"
 
 _RELEASE = re.compile(r"\A\d+\.\d+\.\d+\Z")
 
@@ -90,7 +93,7 @@ def pool_env(extra_env: dict[str, str] | None, key_name: str | None) -> dict[str
             "sub-pool agent needs SUB_POOL_URL and SUB_POOL_KEY: pass them with "
             "`--ae SUB_POOL_URL=… --ae SUB_POOL_KEY=…`, pick a saved key with "
             "`--ak subpool_key=NAME`, export them, or run `sp-claude --setup`")
-    return {**extra, URL_ENV: url, KEY_ENV: key}
+    return {**extra, URL_ENV: url, KEY_ENV: key, HARBOR_ENV: "1"}
 
 
 CLAUDE_WRAPPER = r"""#!/bin/sh
