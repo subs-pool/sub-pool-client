@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -284,6 +285,30 @@ def _agy_env(proxy_url: str, ca_path: str) -> dict[str, str]:
     }
 
 
+def _resolve_agy(configured: str) -> str:
+    """The agy to run: the configured one, else on PATH, else where Google's
+    installer puts it. When there's none, offer to install it (interactive
+    terminals only); otherwise say how."""
+    from sub_pool_client import _agy_install
+    found = _agy_install.find(configured)
+    if found:
+        return found
+    if configured not in ("", "agy"):
+        raise RuntimeError(f"agy not found at {configured!r} (from --agy-bin / cli.toml)")
+    hint = "run `sp-antigravity --install-agy`"
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise RuntimeError(f"agy (Antigravity CLI) is not installed — {hint}")
+    import click
+    if not click.confirm(
+            "agy (Antigravity CLI) is not installed. Download Google's release "
+            f"to {_agy_install.DEFAULT_DIR / 'agy'} now?", default=True, err=True):
+        raise RuntimeError(f"agy is needed — {hint}, or install it yourself")
+    try:
+        return str(_agy_install.install(echo=lambda m: click.echo(m, err=True)))
+    except _agy_install.AgyInstallError as e:
+        raise RuntimeError(str(e)) from None
+
+
 @dataclass(frozen=True)
 class MitmSpec:
     """Run the CLI behind `_mitm_proxy.MitmProxy`: it gets a placeholder
@@ -381,6 +406,9 @@ class CliProvider:
     # Put the CLI behind a local MITM proxy (see MitmSpec). Makes the
     # session swappable like `api_proxy` does.
     mitm: MitmSpec | None = None
+    # configured binary (name or path) -> the one to run; raises RuntimeError
+    # with a message for the user when there's none. None: run it as given.
+    resolve_bin: Callable[[str], str] | None = None
 
 
 CLAUDE = CliProvider(
@@ -491,6 +519,7 @@ ANTIGRAVITY = CliProvider(
     lease_body_extras={"provider": "antigravity"},
     write_credentials=_antigravity_needs_proxy,
     mitm=MitmSpec(write_placeholder=_write_agy_placeholder, env_for=_agy_env),
+    resolve_bin=_resolve_agy,
 )
 
 

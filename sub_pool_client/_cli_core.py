@@ -772,6 +772,12 @@ async def run_session(
             stream=sys.stderr,
         )
     bin_path = bin_override or cfg.bin_for(provider)
+    if provider.resolve_bin is not None:
+        try:
+            bin_path = provider.resolve_bin(bin_path)
+        except RuntimeError as e:
+            click.echo(f"[sp-{provider.name}] {e}", err=True)
+            return 2
     chosen_account = account or cfg.default_account_for(provider)
     home_dir = SP_ROOT / provider.home_subdir
     user_id = os.environ.get("USER") or os.environ.get("USERNAME")

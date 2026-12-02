@@ -11,6 +11,12 @@ Setup / introspection:
     sp-antigravity --account NAME      # bind to a specific Antigravity account
     sp-antigravity --agy-bin /path     # override `agy` binary location
     sp-antigravity --verbose           # print lease / quota events to stderr
+    sp-antigravity --install-agy       # install agy (Google's release) if missing
+
+No agy yet? The first run offers to install it the way Google's installer
+does: its release, checksum-verified, to ~/.local/bin/agy, then `agy install`
+to put that on PATH. An agy you already have (PATH or ~/.local/bin) is used
+as is.
 
 agy reads its token once at start and never re-reads it, so the account is
 supplied through a local HTTPS proxy instead (`_mitm_proxy`): agy runs with a
@@ -60,9 +66,27 @@ from sub_pool_client._cli_provider import ANTIGRAVITY
               help="Bind to a specific Antigravity account, skipping round-robin "
                    "order. Subject to the api key's strategy eligibility.")
 @click.option("--agy-bin", default=None, help="Override path to `agy` binary.")
+@click.option("--install-agy", is_flag=True,
+              help="Install agy from Google's release to ~/.local/bin if it isn't installed, then exit.")
 @click.option("--verbose", is_flag=True,
               help="Print lease / quota events to stderr.")
-def main(agy_args, setup, status, key_name, whoami, add_key, account, agy_bin, verbose) -> None:
+def main(agy_args, setup, status, key_name, whoami, add_key, account, agy_bin,
+         install_agy, verbose) -> None:
+    if install_agy:
+        from sub_pool_client import _agy_install
+        found = _agy_install.find("agy")
+        if found:
+            # As Google's installer: an existing agy is left alone — it
+            # updates itself in the background.
+            click.echo(f"agy is already installed at {found}; it updates itself. "
+                       "To reinstall, delete it first.", err=True)
+            sys.exit(0)
+        try:
+            _agy_install.install(echo=lambda m: click.echo(m, err=True))
+        except _agy_install.AgyInstallError as e:
+            click.echo(f"[sp-antigravity] {e}", err=True)
+            sys.exit(1)
+        sys.exit(0)
     if setup:
         sys.exit(run_setup(ANTIGRAVITY))
     if status:
