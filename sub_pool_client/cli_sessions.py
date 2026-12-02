@@ -9,12 +9,16 @@
     sp-sessions skip ID…        never upload them
     sp-sessions delete ID…      remove them from the pool
 
+Scripted runs (`claude -p`, the SDKs, `codex exec`) count too while the pool
+collects them (its owners decide on the Sessions page); set
+`include_automated = false` below to leave yours out.
 Company-repo sessions go up on their own (hourly, and after each sp-*
 session); everything else only when you pick it. Exclude directories in
 ~/.sub-pool/cli.toml:
 
     [sessions]
     exclude = ["~/personal/*", "~/Documents/private"]
+    include_automated = true
 
 or drop a `.sp-no-collect` file at a repo's root.
 """
@@ -38,9 +42,11 @@ Session collection — what turning it on means / 开启收集意味着什么
          machine (prompts, the agent's replies, tool calls and their output,
          subagents), plus the git state of the repo at start and end
          (remote, commit, uncommitted diff, names of untracked files).
+         Scripted runs (`claude -p`, SDKs, `codex exec`) are included.
   收什么：本机 Claude Code / Codex 会话的完整原文（你的输入、回复、工具调用和
          输出、subagent），以及仓库开始和结束时的状态（remote、commit、未提交的
-         diff、未跟踪文件的文件名）。
+         diff、未跟踪文件的文件名）。脚本跑的会话（`claude -p`、SDK、`codex exec`）
+         也包括在内。
 
   When:  sessions in company repos ({patterns}) are uploaded automatically
          once they've been idle 30 minutes. Anything else stays here until
@@ -103,11 +109,30 @@ def _policy(c: httpx.Client) -> dict:
     if r.status_code in (401, 403):
         _die(f"the pool refused the API key ({r.status_code}).", 3)
     r.raise_for_status()
-    return r.json()
+    pol = r.json()
+    _apply_policy(pol)
+    return pol
 
 
-def _sessions(st: S.State) -> list[S.Session]:
-    found = [S.parse(s, st.parsed) for s in S.discover()]
+def _apply_policy(pol: dict) -> None:
+    """Scripted runs are collected when the pool collects them (an owner's
+    switch on the Sessions page) and this machine hasn't opted out."""
+    _INCLUDE_AUTOMATED[0] = bool(pol.get("include_automated", True)) and _include_automated()
+
+
+def _sessions(st: S.State, *, quiet: bool = False) -> list[S.Session]:
+    found = S.discover()
+    show = not quiet and sys.stderr.isatty()
+    if show:
+        click.echo(f"Scanning {len(found)} sessions…", err=True)
+    last = time.monotonic()
+    for i, s in enumerate(found, 1):
+        S.parse(s, st.parsed)
+        if show and time.monotonic() - last > 2:
+            last = time.monotonic()
+            click.echo(f"  {i}/{len(found)}", err=True)
+            # Keep what's parsed so far: an interrupted first scan isn't lost.
+            st.save()
     live = {str(s.path) for s in found}
     for k in [k for k in st.parsed if k not in live]:
         del st.parsed[k]
@@ -174,7 +199,7 @@ def _resolve(ids: tuple[str, ...], sessions: list[S.Session]) -> list[S.Session]
 
 @click.group(help=__doc__.split("\n\n", 1)[0])
 def main() -> None:
-    pass
+    _INCLUDE_AUTOMATED[0] = _include_automated()
 
 
 @main.command(help="Opt in: show what is collected, then start.")
@@ -203,7 +228,7 @@ def enable(yes: bool) -> None:
         S.install_hooks()
     except Exception as e:  # noqa: BLE001
         problems.append(f"Claude Code hooks not installed: {e}")
-    click.echo(f"Enabled. Hourly sync: {where or 'not scheduled'}. "
+    click.echo(f"Enabled. Sync: {where or 'not scheduled'}. "
                "Sessions from before now are listed by `sp-sessions pending`, "
                "never sent on their own.")
     for p in problems:
@@ -221,6 +246,18 @@ def disable() -> None:
                "(`sp-sessions delete ID` removes yours).")
 
 
+def _include_automated() -> bool:
+    return bool(S.user_config().get("include_automated", True))
+
+
+# Read once per run (see main).
+_INCLUDE_AUTOMATED = [False]
+
+
+def _decide(sess: S.Session, state: S.State, patterns: list[str], rules: list[str]) -> S.Decision:
+    return S.decide(sess, state, patterns, rules, include_automated=_INCLUDE_AUTOMATED[0])
+
+
 def _rules() -> list[str]:
     r = S.user_config().get("exclude") or []
     return [str(x) for x in r] if isinstance(r, list) else []
@@ -235,7 +272,7 @@ def status(show_all: bool) -> None:
                + (f" since {_when(st.enabled_at)}" if st.enabled else "")
                + (f" — but not here ({sandbox})" if sandbox else ""))
     click.echo(f"last sync    {_when(st.last_sync)}")
-    click.echo(f"schedule     {'installed' if S.schedule_installed() else 'not installed'}")
+    click.echo(f"schedule     {S.schedule_state()}")
     click.echo(f"claude hooks {'installed' if S.hooks_installed() else 'not installed'}")
     patterns: list[str] = []
     cfg = None
@@ -244,16 +281,24 @@ def status(show_all: bool) -> None:
     if cfg is not None:
         try:
             with _client(cfg) as c:
-                patterns = c.get("/transcripts/policy").json().get("auto_remotes") or []
+                pol = c.get("/transcripts/policy").json()
+                _apply_policy(pol)
+                patterns = pol.get("auto_remotes") or []
         except Exception:  # noqa: BLE001
             click.echo("pool         unreachable — company repos can't be told apart", err=True)
     sessions = _sessions(st)
     st.save()
     rules = _rules()
+    if not show_all and not _INCLUDE_AUTOMATED[0]:
+        scripted = sum(1 for s in sessions if s.automated)
+        sessions = [s for s in sessions if not s.automated]
+        if scripted:
+            click.echo(f"scripted     {scripted} run(s) of `claude -p` / SDK / `codex exec`, "
+                       "not collected (--all lists them)")
     shown = sessions if show_all else sessions[:30]
     click.echo("")
     for s in shown:
-        d = S.decide(s, st, patterns, rules)
+        d = _decide(s, st, patterns, rules)
         click.echo(f"{s.short}  {s.source:9}  {_when(s.last_write())}  {d.action:9}  "
                    f"{(s.cwd or '—')[-48:]}\n          {d.reason}")
     if len(sessions) > len(shown):
@@ -292,11 +337,11 @@ def sync(dry_run: bool, quiet: bool) -> None:
                     click.echo("collection is off on the pool; nothing sent.")
                 return
             st = S.State.load()
-            sessions = _sessions(st)
+            sessions = _sessions(st, quiet=quiet)
             rules = _rules()
             sent = failed = 0
             for s in sessions:
-                d = S.decide(s, st, pol.get("auto_remotes") or [], rules)
+                d = _decide(s, st, pol.get("auto_remotes") or [], rules)
                 if d.action != S.AUTO:
                     continue
                 ok, msg = _upload(c, s, "auto", d.repo, int(pol.get("max_bytes") or 0), st,
@@ -316,14 +361,15 @@ def sync(dry_run: bool, quiet: bool) -> None:
                 st.save()
             if not quiet:
                 pending = sum(1 for s in sessions
-                              if S.decide(s, st, pol.get("auto_remotes") or [], rules).action
+                              if _decide(s, st, pol.get("auto_remotes") or [], rules).action
                               == S.PENDING)
                 click.echo(f"{'would send' if dry_run else 'sent'} {sent}, failed {failed}; "
                            f"{pending} waiting for you (`sp-sessions pending`).")
 
 
 @main.command(help="Sessions that wait for you to upload or skip.")
-def pending() -> None:
+@click.option("--all", "show_all", is_flag=True, help="One line per session, not per directory.")
+def pending(show_all: bool) -> None:
     st = S.State.load()
     patterns: list[str] = []
     cfg = _pool()
@@ -331,15 +377,40 @@ def pending() -> None:
         patterns = _policy(c).get("auto_remotes") or []
     sessions = _sessions(st)
     st.save()
-    rows = [(s, S.decide(s, st, patterns, _rules())) for s in sessions]
+    rules = _rules()
+    rows = [(s, _decide(s, st, patterns, rules)) for s in sessions]
     rows = [(s, d) for s, d in rows if d.action == S.PENDING]
     if not rows:
         click.echo("Nothing waiting.")
         return
+    if show_all:
+        for s, d in rows:
+            click.echo(f"{s.short}  {s.source:9}  {_when(s.last_write())}  {_size(s.size):>8}  "
+                       f"{s.message_count:>4} msgs  {(s.cwd or '—')[-48:]}\n          {d.reason}")
+        click.echo("\nUpload: sp-sessions upload ID… (or --project PATH);  skip: sp-sessions skip ID…")
+        return
+    # One line per place: thousands of scripted runs in fresh work dirs are
+    # one decision, not thousands (see _sessions.group_of).
+    groups: dict[str, list] = {}
     for s, d in rows:
-        click.echo(f"{s.short}  {s.source:9}  {_when(s.last_write())}  {_size(s.size):>8}  "
-                   f"{s.message_count:>4} msgs  {(s.cwd or '—')[-48:]}\n          {d.reason}")
-    click.echo("\nUpload: sp-sessions upload ID… (or --project PATH);  skip: sp-sessions skip ID…")
+        groups.setdefault(S.group_of(s.cwd), []).append((s, d))
+    order = sorted(groups.items(), key=lambda kv: max(s.last_write() for s, _ in kv[1]),
+                   reverse=True)
+    shown = order[:20]
+    for where, items in shown:
+        reasons = sorted({d.reason for _, d in items})
+        newest = max(s.last_write() for s, _ in items)
+        total = sum(s.size for s, _ in items)
+        scripted = sum(1 for s, _ in items if s.automated)
+        kind = f", {scripted} scripted" if scripted else ""
+        click.echo(f"{len(items):>5} session(s){kind}  {_size(total):>8}  last {_when(newest)}  {where}")
+        click.echo(f"      {'; '.join(reasons)[:150]}")
+    rest = order[len(shown):]
+    if rest:
+        n = sum(len(items) for _, items in rest)
+        click.echo(f"\n… and {n} more session(s) in {len(rest)} other place(s) (--all lists every session)")
+    click.echo(f"\n{len(rows)} session(s) waiting. Upload a directory: sp-sessions upload --project PATH "
+               "(everything under it);  one by one: sp-sessions pending --all, then upload / skip ID…")
 
 
 @main.command(help="Upload sessions you choose (shown first).")
@@ -357,7 +428,8 @@ def upload(ids: tuple[str, ...], project: str | None, yes: bool) -> None:
     if project:
         root = str(Path(project).expanduser().resolve())
         chosen += [s for s in sessions if s.cwd and (s.cwd == root or s.cwd.startswith(root + "/"))
-                   and time.time() - s.last_write() >= S.QUIET_S and s not in chosen]
+                   and time.time() - s.last_write() >= S.QUIET_S and s not in chosen
+                   and (_INCLUDE_AUTOMATED[0] or not s.automated)]
     if not chosen:
         _die("no finished sessions there.", 1)
     for s in chosen:

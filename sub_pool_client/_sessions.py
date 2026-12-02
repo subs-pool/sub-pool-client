@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import gzip
 import hashlib
+import io
 import json
 import os
 import platform
@@ -49,7 +51,7 @@ CONSENT_VERSION = 1
 FORMAT = 1
 MAX_DIFF_BYTES = 5 * 1024 * 1024
 MAX_UNTRACKED = 2000
-GIT_TIMEOUT_S = 20
+GIT_TIMEOUT_S = 5
 NO_COLLECT_MARK = ".sp-no-collect"
 # An sp-* start snapshot matches a session that began within this long after.
 SNAPSHOT_MATCH_S = 10 * 60
@@ -194,22 +196,51 @@ class RepoInfo:
     branch: str = ""
 
 
+def git_root(cwd: str) -> Path | None:
+    """The checkout `cwd` is in, found by looking for `.git` upward — no git
+    process for the (many) directories that aren't one."""
+    p = Path(cwd)
+    for d in (p, *p.parents):
+        if (d / ".git").exists():
+            return d
+    return None
+
+
 def repo_info(cwd: str) -> RepoInfo | None:
     """None when `cwd` is gone or not inside a git checkout."""
     if not cwd or not Path(cwd).is_dir():
         return None
-    root = _git(cwd, "rev-parse", "--show-toplevel")
+    root = git_root(cwd)
     if root is None:
         return None
-    info = RepoInfo(root=root.strip())
-    remote = _git(cwd, "remote", "get-url", "origin")
-    if remote is None:
-        names = (_git(cwd, "remote") or "").split()
-        remote = _git(cwd, "remote", "get-url", names[0]) if names else None
+    r = str(root)
+    info = RepoInfo(root=r)
+    remote = _git(r, "config", "--get", "remote.origin.url")
+    if not remote:
+        names = (_git(r, "remote") or "").split()
+        remote = _git(r, "remote", "get-url", names[0]) if names else None
     info.remote = (remote or "").strip()
-    info.head = (_git(cwd, "rev-parse", "HEAD") or "").strip()
-    info.branch = (_git(cwd, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
+    out = (_git(r, "rev-parse", "HEAD", "--abbrev-ref", "HEAD") or "").split()
+    info.head = out[0] if out and len(out[0]) == 40 else ""
+    info.branch = out[1] if len(out) > 1 else ""
     return info
+
+
+# repo_info per checkout for one run: thousands of sessions share a handful
+# of repos, and asking git per session made `pending` take minutes.
+_REPO_CACHE: dict[str, RepoInfo | None] = {}
+
+
+def repo_info_cached(cwd: str) -> RepoInfo | None:
+    if not cwd or not Path(cwd).is_dir():
+        return None
+    root = git_root(cwd)
+    if root is None:
+        return None
+    key = str(root)
+    if key not in _REPO_CACHE:
+        _REPO_CACHE[key] = repo_info(key)
+    return _REPO_CACHE[key]
 
 
 def snapshot(cwd: str) -> tuple[dict, bytes] | None:
@@ -266,6 +297,17 @@ class Session:
     models: list[str] = field(default_factory=list)
     message_count: int = 0
     branch: str = ""
+    # How the CLI was started: claude's `entrypoint` (cli, claude-desktop,
+    # sdk-cli for `claude -p`, sdk-py / sdk-ts), codex's `originator`
+    # (codex-tui, Codex Desktop, codex_exec for `codex exec`).
+    entrypoint: str = ""
+
+    @property
+    def automated(self) -> bool:
+        """A scripted run (`claude -p`, the SDKs, `codex exec`) rather than
+        someone working with the agent — not what's being collected."""
+        e = self.entrypoint.lower()
+        return e.startswith("sdk") or e == "codex_exec"
 
     @property
     def key(self) -> str:
@@ -285,18 +327,28 @@ class Session:
         return out
 
     def fingerprint(self) -> str:
+        cached = self.__dict__.get("_fp")
+        if cached is not None:
+            return cached
         parts = []
         for p, _ in self.files():
             with contextlib.suppress(OSError):
                 st = p.stat()
                 parts.append(f"{p}:{st.st_size}:{int(st.st_mtime)}")
-        return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
+        self.__dict__["_fp"] = hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
+        return self.__dict__["_fp"]
 
     def last_write(self) -> float:
+        """Newest write of any of its files. Walks the session's directory,
+        so it's worked out once per run."""
+        cached = self.__dict__.get("_last_write")
+        if cached is not None:
+            return cached
         newest = self.mtime
         for p, _ in self.files():
             with contextlib.suppress(OSError):
                 newest = max(newest, p.stat().st_mtime)
+        self.__dict__["_last_write"] = newest
         return newest
 
 
@@ -355,6 +407,10 @@ def discover(environ: dict[str, str] | None = None) -> list[Session]:
     return found
 
 
+# Bumped when parse() learns a field, so cached entries are read again.
+PARSE_VERSION = 2
+
+
 def _ts(v: Any) -> float | None:
     if isinstance(v, (int, float)):
         return float(v) / (1000.0 if v > 1e12 else 1.0)
@@ -367,11 +423,12 @@ def _ts(v: Any) -> float | None:
 def parse(s: Session, cache: dict[str, dict] | None = None) -> Session:
     """Fill cwd / times / models / message count by reading the file once
     (cached by size + mtime)."""
-    fp = f"{s.size}:{int(s.mtime)}"
+    fp = f"{PARSE_VERSION}:{s.size}:{int(s.mtime)}"
     key = str(s.path)
     hit = (cache or {}).get(key)
     if hit and hit.get("fp") == fp:
-        for k in ("cwd", "started_at", "ended_at", "models", "message_count", "branch"):
+        for k in ("cwd", "started_at", "ended_at", "models", "message_count", "branch",
+                  "entrypoint"):
             setattr(s, k, hit.get(k, getattr(s, k)))
         return s
     models: list[str] = []
@@ -394,7 +451,8 @@ def parse(s: Session, cache: dict[str, dict] | None = None) -> Session:
     if cache is not None:
         cache[key] = {"fp": fp, "cwd": s.cwd, "started_at": s.started_at,
                       "ended_at": s.ended_at, "models": s.models,
-                      "message_count": s.message_count, "branch": s.branch}
+                      "message_count": s.message_count, "branch": s.branch,
+                      "entrypoint": s.entrypoint}
     return s
 
 
@@ -407,6 +465,8 @@ def _parse_claude_line(s: Session, d: dict, models: list[str]) -> None:
         s.cwd = d["cwd"]
     if not s.branch and isinstance(d.get("gitBranch"), str):
         s.branch = d["gitBranch"]
+    if not s.entrypoint and isinstance(d.get("entrypoint"), str):
+        s.entrypoint = d["entrypoint"][:32]
     if d.get("type") in ("user", "assistant") and not d.get("isMeta"):
         s.message_count += 1
         msg = d.get("message")
@@ -426,6 +486,8 @@ def _parse_codex_line(s: Session, d: dict, models: list[str]) -> None:
     if typ in ("session_meta", "turn_context") and not s.cwd and isinstance(p.get("cwd"), str):
         s.cwd = p["cwd"]
     if typ == "session_meta":
+        if not s.entrypoint and isinstance(p.get("originator"), str):
+            s.entrypoint = p["originator"][:32]
         git = p.get("git")
         if isinstance(git, dict) and isinstance(git.get("branch"), str):
             s.branch = git["branch"]
@@ -439,8 +501,8 @@ def _parse_codex_line(s: Session, d: dict, models: list[str]) -> None:
 
 # ------------------------------------------------------------------ decisions
 
-WAIT, AUTO, PENDING, EXCLUDED, UPLOADED, SKIPPED = (
-    "active", "auto", "pending", "excluded", "uploaded", "skipped")
+WAIT, AUTO, PENDING, EXCLUDED, UPLOADED, SKIPPED, AUTOMATED = (
+    "active", "auto", "pending", "excluded", "uploaded", "skipped", "automated")
 
 
 @dataclass
@@ -461,6 +523,24 @@ def _no_collect(cwd: str, root: str | None) -> bool:
     return False
 
 
+def group_of(cwd: str) -> str:
+    """Where `pending` lists a session: its git checkout, else the first two
+    directories under HOME (or under /), so thousands of scripted runs in
+    fresh work dirs read as one place — one `upload --project` each."""
+    if not cwd:
+        return "—"
+    root = git_root(cwd) if Path(cwd).is_dir() else None
+    if root is not None:
+        return str(root)
+    p = Path(cwd)
+    home = Path.home()
+    try:
+        rel = p.relative_to(home)
+        return str(home.joinpath(*rel.parts[:2])) if rel.parts else str(home)
+    except ValueError:
+        return "/" + "/".join(p.parts[1:3])
+
+
 def excluded_by_rule(cwd: str, rules: list[str]) -> str | None:
     if not cwd:
         return None
@@ -474,21 +554,24 @@ def excluded_by_rule(cwd: str, rules: list[str]) -> str | None:
 
 
 def decide(s: Session, st: State, patterns: list[str], rules: list[str],
-           now: float | None = None) -> Decision:
+           now: float | None = None, *, include_automated: bool = True) -> Decision:
     now = time.time() if now is None else now
     if s.key in st.skipped:
         return Decision(SKIPPED, "you skipped it")
+    if s.automated and not include_automated:
+        return Decision(AUTOMATED, f"a scripted run ({s.entrypoint}), not a conversation")
     if now - s.last_write() < QUIET_S:
         return Decision(WAIT, "still being written")
     rule = excluded_by_rule(s.cwd, rules)
     if rule:
         return Decision(EXCLUDED, f"matches your exclude rule {rule!r}")
-    repo = repo_info(s.cwd) if s.cwd else None
-    if s.cwd and _no_collect(s.cwd, repo.root if repo else None):
-        return Decision(EXCLUDED, f"the repo has {NO_COLLECT_MARK}", repo)
+    # Before any git call: an upload whose files haven't changed is done.
     prev = st.uploaded.get(s.key)
     if prev and prev.get("fp") == s.fingerprint():
-        return Decision(UPLOADED, f"uploaded ({prev.get('kind')}, v{prev.get('version')})", repo)
+        return Decision(UPLOADED, f"uploaded ({prev.get('kind')}, v{prev.get('version')})")
+    repo = repo_info_cached(s.cwd) if s.cwd else None
+    if s.cwd and _no_collect(s.cwd, repo.root if repo else None):
+        return Decision(EXCLUDED, f"the repo has {NO_COLLECT_MARK}", repo)
     changed = " (changed since you uploaded it)" if prev else ""
     if not s.cwd:
         return Decision(PENDING, "no working directory recorded" + changed)
@@ -651,16 +734,28 @@ def build_bundle(s: Session, kind: str, repo: RepoInfo | None, workdir: Path) ->
         "cwd_name": Path(s.cwd).name if s.cwd else "",
         "started_at": s.started_at, "ended_at": s.ended_at,
         "models": s.models, "message_count": s.message_count,
+        "entrypoint": s.entrypoint, "automated": s.automated,
         "lease_ids": leases, "accounts": accounts,
         "client_version": client_version(), "platform": platform.system().lower(),
         "has_start_state": start_meta is not None, "has_end_state": end_meta is not None,
     }
-    with tarfile.open(out, "w:gz", compresslevel=6) as tar:
+    # Deterministic bytes for the same content (gzip header time 0, members
+    # stamped with the session's last write, no owner names), so the pool's
+    # content dedup sees a re-sent session as the same upload.
+    stamp = int(s.last_write())
+    with open(out, "wb") as raw, \
+            gzip.GzipFile(filename="", fileobj=raw, mode="wb", compresslevel=6, mtime=0) as gz, \
+            tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        def _norm(info: tarfile.TarInfo) -> tarfile.TarInfo:
+            info.mtime, info.mode = stamp, 0o600
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            return info
+
         def add_bytes(name: str, data: bytes) -> None:
             info = tarfile.TarInfo(name)
-            info.size, info.mtime, info.mode = len(data), int(time.time()), 0o600
-            import io
-            tar.addfile(info, io.BytesIO(data))
+            info.size = len(data)
+            tar.addfile(_norm(info), io.BytesIO(data))
 
         for src, name in s.files():
             red = workdir / "part"
@@ -669,7 +764,8 @@ def build_bundle(s: Session, kind: str, repo: RepoInfo | None, workdir: Path) ->
                     _redact_file(src, dst, counts)
                 else:
                     dst.write(redact(src.read_bytes(), counts))
-            tar.add(red, arcname=name)
+            with open(red, "rb") as f:
+                tar.addfile(_norm(tar.gettarinfo(str(red), arcname=name)), f)
             red.unlink()
         if start_meta is not None:
             add_bytes("repo/start.json", json.dumps(start_meta, indent=1).encode())
@@ -716,14 +812,21 @@ def install_schedule() -> str:
                 "StandardOutPath": str(log), "StandardErrorPath": str(log),
                 "ProcessType": "Background", "LowPriorityIO": True, "Nice": 10,
             }, f)
-        uid = os.getuid()
-        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"],
-                       capture_output=True, check=False)
-        r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(p)],
+        # The GUI domain first: it's where ~/Library/LaunchAgents loads at
+        # login. A terminal outside the login session (SSH, mainly) can't
+        # reach it ("125: Domain does not support specified action"); the
+        # per-user domain works there until a reboot. If neither takes, the
+        # plist is still in LaunchAgents and loads at the next login. A job
+        # loaded in both domains just syncs twice; the sync lock makes the
+        # second a no-op.
+        for domain in _launchd_domains():
+            subprocess.run(["launchctl", "bootout", f"{domain}/{LAUNCHD_LABEL}"],
                            capture_output=True, check=False)
-        if r.returncode != 0:
-            raise RuntimeError(f"launchctl bootstrap failed: {r.stderr.decode(errors='replace')[:200]}")
-        return f"launchd ({p})"
+            r = subprocess.run(["launchctl", "bootstrap", domain, str(p)],
+                               capture_output=True, check=False)
+            if r.returncode == 0:
+                return f"launchd, hourly ({domain})"
+        return "launchd, hourly from your next login (this terminal isn't in your login session)"
     cur = subprocess.run(["crontab", "-l"], capture_output=True, check=False)
     lines = [ln for ln in cur.stdout.decode(errors="replace").splitlines() if CRON_MARK not in ln] \
         if cur.returncode == 0 else []
@@ -736,10 +839,16 @@ def install_schedule() -> str:
     return "cron (hourly)"
 
 
+def _launchd_domains() -> list[str]:
+    uid = os.getuid()
+    return [f"gui/{uid}", f"user/{uid}"]
+
+
 def remove_schedule() -> None:
     if platform.system() == "Darwin":
-        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"],
-                       capture_output=True, check=False)
+        for domain in _launchd_domains():
+            subprocess.run(["launchctl", "bootout", f"{domain}/{LAUNCHD_LABEL}"],
+                           capture_output=True, check=False)
         _launchd_plist().unlink(missing_ok=True)
         return
     cur = subprocess.run(["crontab", "-l"], capture_output=True, check=False)
@@ -751,6 +860,20 @@ def remove_schedule() -> None:
     keep = [ln for ln in text.splitlines() if CRON_MARK not in ln]
     subprocess.run(["crontab", "-"], input=("\n".join(keep) + "\n").encode(),
                    capture_output=True, check=False)
+
+
+def schedule_state() -> str:
+    """What `status` shows: is the hourly sync actually going to run?"""
+    if platform.system() == "Darwin":
+        loaded = [d for d in _launchd_domains()
+                  if subprocess.run(["launchctl", "print", f"{d}/{LAUNCHD_LABEL}"],
+                                    capture_output=True, check=False).returncode == 0]
+        if loaded:
+            return f"hourly (launchd {', '.join(loaded)})"
+        if _launchd_plist().exists():
+            return "from your next login (plist in ~/Library/LaunchAgents, not loaded yet)"
+        return "not installed"
+    return "hourly (cron)" if schedule_installed() else "not installed"
 
 
 def schedule_installed() -> bool:
