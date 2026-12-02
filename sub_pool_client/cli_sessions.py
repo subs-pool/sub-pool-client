@@ -151,9 +151,86 @@ def _size(n: int) -> str:
     return f"{n} B"
 
 
-def _upload(c: httpx.Client, s: S.Session, kind: str, repo, max_bytes: int,
+def _detail(r: httpx.Response) -> str:
+    detail = r.text[:200]
+    try:
+        detail = r.json().get("detail", detail)
+    except ValueError:
+        pass
+    return f"refused ({r.status_code}): {detail}"
+
+
+# Chunks of a direct upload: a multiple of 256 KiB, as GCS requires.
+CHUNK = 16 * 1024 * 1024
+RETRIES = 8
+
+
+def _put_resumable(c: httpx.Client, url: str, with_auth: bool, path: Path, size: int) -> None:
+    """Send the file to a resumable upload URL (a GCS session URI, or the
+    pool's own stand-in), chunk by chunk; on a failure ask how much arrived
+    and carry on from there. Raises on giving up."""
+    # A GCS session URI is a capability by itself — never send it our key.
+    sender = c if with_auth else httpx.Client(timeout=httpx.Timeout(300.0, connect=20.0),
+                                              trust_env=True)
+    try:
+        offset, failures = 0, 0
+        with open(path, "rb") as f:
+            while True:
+                try:
+                    if offset >= size:
+                        r = sender.put(url, headers={"Content-Range": f"bytes */{size}"})
+                    else:
+                        f.seek(offset)
+                        chunk = f.read(CHUNK)
+                        end = offset + len(chunk) - 1
+                        r = sender.put(url, content=chunk, headers={
+                            "Content-Range": f"bytes {offset}-{end}/{size}",
+                            "Content-Type": "application/gzip"})
+                    if r.status_code in (200, 201):
+                        return
+                    if r.status_code == 308:
+                        rng = r.headers.get("range", "")
+                        offset = int(rng.rsplit("-", 1)[1]) + 1 if rng else 0
+                        failures = 0
+                        continue
+                    if r.status_code < 500 and r.status_code != 429:
+                        raise RuntimeError(_detail(r))
+                except httpx.HTTPError:
+                    pass
+                failures += 1
+                if failures > RETRIES:
+                    raise RuntimeError("upload kept failing; try again later")
+                time.sleep(min(60, 2 ** failures))
+                # Where did it get to? (GCS answers 308 + Range, or 200 if done.)
+                try:
+                    r = sender.put(url, headers={"Content-Range": f"bytes */{size}"})
+                    if r.status_code in (200, 201):
+                        return
+                    if r.status_code == 308:
+                        rng = r.headers.get("range", "")
+                        offset = int(rng.rsplit("-", 1)[1]) + 1 if rng else 0
+                except httpx.HTTPError:
+                    pass
+    finally:
+        if sender is not c:
+            sender.close()
+
+
+def _record(st: S.State, s: S.Session, kind: str, res: dict) -> None:
+    st.uploaded[s.key] = {"fp": s.fingerprint(), "kind": kind,
+                          "version": res.get("version"), "at": time.time()}
+    st.skipped.pop(s.key, None)
+
+
+def _upload(c: httpx.Client, s: S.Session, kind: str, repo, pol: dict,
             st: S.State, *, dry_run: bool = False) -> tuple[bool, str]:
-    """Build and send one bundle; record it in `st`. (ok, message)."""
+    """Build and send one bundle; record it in `st`. (ok, message).
+
+    A pool that offers it (upload_api 2) gets the bytes directly into its
+    blob store — resumable, no load-balancer timeout, up to max_direct_bytes;
+    an older one through POST /transcripts."""
+    direct = int(pol.get("upload_api") or 1) >= 2
+    max_bytes = int((pol.get("max_direct_bytes") if direct else pol.get("max_bytes")) or 0)
     work = Path(tempfile.mkdtemp(prefix="sp-sessions-"))
     try:
         b = S.build_bundle(s, kind, repo, work)
@@ -163,20 +240,32 @@ def _upload(c: httpx.Client, s: S.Session, kind: str, repo, max_bytes: int,
             return False, f"too large ({_size(b.size)} compressed, limit {_size(max_bytes)})"
         if dry_run:
             return True, f"would upload ({note})"
-        with open(b.path, "rb") as f:
-            r = c.post("/transcripts", content=f.read(),
-                       headers={"Content-Type": "application/gzip"})
-        if r.status_code != 201:
-            detail = r.text[:200]
-            try:
-                detail = r.json().get("detail", detail)
-            except ValueError:
-                pass
-            return False, f"refused ({r.status_code}): {detail}"
-        res = r.json()
-        st.uploaded[s.key] = {"fp": s.fingerprint(), "kind": kind,
-                              "version": res.get("version"), "at": time.time()}
-        st.skipped.pop(s.key, None)
+        if direct:
+            sha = S.sha256_file(b.path)
+            r = c.post("/transcripts/uploads", json={"meta": b.meta, "size": b.size,
+                                                      "sha256": sha})
+            if r.status_code != 201:
+                return False, _detail(r)
+            res = r.json()
+            if not res.get("duplicate"):
+                try:
+                    _put_resumable(c, res["upload_url"], bool(res.get("upload_auth")),
+                                   b.path, b.size)
+                except RuntimeError as e:
+                    return False, f"upload failed: {e}"
+                r = c.post(f"/transcripts/uploads/{res['ticket']}/commit")
+                if r.status_code != 201:
+                    return False, _detail(r)
+                res = r.json()
+        else:
+            with open(b.path, "rb") as f:   # streamed, not read into memory
+                r = c.post("/transcripts", content=f,
+                           headers={"Content-Type": "application/gzip",
+                                    "Content-Length": str(b.size)})
+            if r.status_code != 201:
+                return False, _detail(r)
+            res = r.json()
+        _record(st, s, kind, res)
         return True, f"uploaded v{res.get('version')}" + (
             " (already there)" if res.get("duplicate") else "") + f" — {note}"
     except httpx.HTTPError as e:
@@ -344,7 +433,7 @@ def sync(dry_run: bool, quiet: bool) -> None:
                 d = _decide(s, st, pol.get("auto_remotes") or [], rules)
                 if d.action != S.AUTO:
                     continue
-                ok, msg = _upload(c, s, "auto", d.repo, int(pol.get("max_bytes") or 0), st,
+                ok, msg = _upload(c, s, "auto", d.repo, pol, st,
                                   dry_run=dry_run)
                 if ok:
                     sent += 1
@@ -446,7 +535,7 @@ def upload(ids: tuple[str, ...], project: str | None, yes: bool) -> None:
             _die("session collection is off on this pool.", 3)
         for s in chosen:
             repo = S.repo_info(s.cwd) if s.cwd else None
-            ok, msg = _upload(c, s, "manual", repo, int(pol.get("max_bytes") or 0), st)
+            ok, msg = _upload(c, s, "manual", repo, pol, st)
             failed += not ok
             click.echo(f"{s.short}: {msg}", err=not ok)
             if ok:

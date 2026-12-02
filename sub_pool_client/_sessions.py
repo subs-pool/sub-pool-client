@@ -693,6 +693,14 @@ def _lease_refs(s: Session) -> tuple[list[str], list[str]]:
     return leases[:50], accounts[:50]
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 @dataclass
 class Built:
     path: Path
