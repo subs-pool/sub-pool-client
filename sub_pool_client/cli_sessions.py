@@ -5,7 +5,7 @@
     sp-sessions status          what each recent session will do, and why
     sp-sessions sync            upload what's due now (--dry-run to preview)
     sp-sessions pending         sessions that wait for you to choose
-    sp-sessions upload ID…      upload them (or --project PATH for a directory)
+    sp-sessions upload ID…      upload them (or --project PATH…, or --pending for all)
     sp-sessions skip ID…        never upload them
     sp-sessions delete ID…      remove them from the pool
 
@@ -476,7 +476,8 @@ def pending(show_all: bool) -> None:
         for s, d in rows:
             click.echo(f"{s.short}  {s.source:9}  {_when(s.last_write())}  {_size(s.size):>8}  "
                        f"{s.message_count:>4} msgs  {(s.cwd or '—')[-48:]}\n          {d.reason}")
-        click.echo("\nUpload: sp-sessions upload ID… (or --project PATH);  skip: sp-sessions skip ID…")
+        click.echo("\nUpload: sp-sessions upload ID… (or --project PATH…, --pending);  "
+                   "skip: sp-sessions skip ID…")
         return
     # One line per place: thousands of scripted runs in fresh work dirs are
     # one decision, not thousands (see _sessions.group_of).
@@ -498,48 +499,75 @@ def pending(show_all: bool) -> None:
     if rest:
         n = sum(len(items) for _, items in rest)
         click.echo(f"\n… and {n} more session(s) in {len(rest)} other place(s) (--all lists every session)")
-    click.echo(f"\n{len(rows)} session(s) waiting. Upload a directory: sp-sessions upload --project PATH "
-               "(everything under it);  one by one: sp-sessions pending --all, then upload / skip ID…")
+    click.echo(f"\n{len(rows)} session(s) waiting. Upload: sp-sessions upload --project PATH… "
+               "(everything under each), or --pending (all of it);  "
+               "one by one: sp-sessions pending --all, then upload / skip ID…")
 
 
 @main.command(help="Upload sessions you choose (shown first).")
 @click.argument("ids", nargs=-1)
-@click.option("--project", type=click.Path(file_okay=False), default=None,
-              help="Every finished session whose directory is in PATH.")
+@click.option("--project", "projects", multiple=True, type=click.Path(file_okay=False),
+              help="Every finished session whose directory is in PATH (repeatable).")
+@click.option("--pending", "all_pending", is_flag=True,
+              help="Everything `sp-sessions pending` lists.")
 @click.option("--yes", is_flag=True, help="Skip the confirmation.")
-def upload(ids: tuple[str, ...], project: str | None, yes: bool) -> None:
+def upload(ids: tuple[str, ...], projects: tuple[str, ...], all_pending: bool, yes: bool) -> None:
     _guard_sandbox()
-    st = S.State.load()
-    if not ids and not project:
-        _die("name sessions (IDs from `sp-sessions pending`) or --project PATH", 2)
-    sessions = _sessions(st)
-    chosen = _resolve(ids, sessions) if ids else []
-    if project:
-        root = str(Path(project).expanduser().resolve())
-        chosen += [s for s in sessions if s.cwd and (s.cwd == root or s.cwd.startswith(root + "/"))
-                   and time.time() - s.last_write() >= S.QUIET_S and s not in chosen
-                   and (_INCLUDE_AUTOMATED[0] or not s.automated)]
-    if not chosen:
-        _die("no finished sessions there.", 1)
-    for s in chosen:
-        click.echo(f"{s.short}  {s.source:9}  {_when(s.last_write())}  {_size(s.size):>8}  "
-                   f"{(s.cwd or '—')[-48:]}")
-    if not yes and not click.confirm(
-            f"Upload these {len(chosen)} session(s)? They are kept permanently.", default=False):
-        _die("nothing uploaded.", 1)
+    if not ids and not projects and not all_pending:
+        _die("name sessions (IDs from `sp-sessions pending`), --project PATH, or --pending", 2)
     cfg = _pool()
-    failed = 0
     with _client(cfg) as c:
         pol = _policy(c)
-        if not pol.get("enabled"):
-            _die("session collection is off on this pool.", 3)
-        for s in chosen:
-            repo = S.repo_info(s.cwd) if s.cwd else None
+    if not pol.get("enabled"):
+        _die("session collection is off on this pool.", 3)
+    patterns = pol.get("auto_remotes") or []
+    st = S.State.load()
+    sessions = _sessions(st)
+    st.save()
+    rules = _rules()
+    # Named IDs go as asked. A directory or --pending takes what is waiting
+    # for a decision there: not sessions still being written, already
+    # uploaded unchanged, excluded or skipped (name them to force one).
+    chosen = _resolve(ids, sessions) if ids else []
+    picked = {s.key for s in chosen}
+    roots = [str(Path(p).expanduser().resolve()) for p in projects]
+
+    def _wanted(s: S.Session) -> bool:
+        if s.key in picked:
+            return False
+        if roots and not (s.cwd and any(s.cwd == r or s.cwd.startswith(r + "/") for r in roots)):
+            return False
+        return _decide(s, st, patterns, rules).action in (S.PENDING, S.AUTO)
+
+    if projects or all_pending:
+        for s in sessions:
+            if _wanted(s):
+                chosen.append(s)
+                picked.add(s.key)
+    if not chosen:
+        _die("nothing to upload there (finished, not yet uploaded, not excluded).", 1)
+    for s in chosen[:20]:
+        click.echo(f"{s.short}  {s.source:9}  {_when(s.last_write())}  {_size(s.size):>8}  "
+                   f"{(s.cwd or '—')[-48:]}")
+    if len(chosen) > 20:
+        click.echo(f"… and {len(chosen) - 20} more")
+    total = sum(s.size for s in chosen)
+    if not yes and not click.confirm(
+            f"Upload these {len(chosen)} session(s) ({_size(total)} before compression)? "
+            "They are kept permanently.", default=False):
+        _die("nothing uploaded.", 1)
+    failed = 0
+    with _client(cfg) as c:
+        for i, s in enumerate(chosen, 1):
+            repo = S.repo_info_cached(s.cwd) if s.cwd else None
             ok, msg = _upload(c, s, "manual", repo, pol, st)
             failed += not ok
-            click.echo(f"{s.short}: {msg}", err=not ok)
+            prefix = f"[{i}/{len(chosen)}] " if len(chosen) > 1 else ""
+            click.echo(f"{prefix}{s.short}: {msg}", err=not ok)
             if ok:
                 st.save()
+    if len(chosen) > 1:
+        click.echo(f"{len(chosen) - failed} uploaded, {failed} failed.")
     sys.exit(1 if failed else 0)
 
 
