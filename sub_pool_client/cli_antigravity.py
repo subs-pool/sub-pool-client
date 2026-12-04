@@ -66,6 +66,9 @@ from sub_pool_client._cli_provider import ANTIGRAVITY
               help="Show how many leases the key's sub-pool can hold at once, and how many are in use.")
 @click.option("--add-key", default=None, metavar="NAME",
               help="Save another API key under NAME (e.g. one per sub-pool).")
+@click.option("--allow-degraded", is_flag=True, envvar="SUB_POOL_ALLOW_DEGRADED",
+              help="Also lease accounts marked degraded (upstream throttling). "
+                   "Off by default: they answer slowly or stall.")
 @click.option("--account", default=None,
               help="Bind to a specific Antigravity account, skipping round-robin "
                    "order. Subject to the api key's strategy eligibility.")
@@ -74,7 +77,7 @@ from sub_pool_client._cli_provider import ANTIGRAVITY
               help="Install agy from Google's release to ~/.local/bin if it isn't installed, then exit.")
 @click.option("--verbose", is_flag=True,
               help="Print lease / quota events to stderr.")
-def main(agy_args, setup, status, key_name, whoami, capacity, add_key, account, agy_bin,
+def main(agy_args, setup, status, key_name, whoami, capacity, add_key, allow_degraded, account, agy_bin,
          install_agy, verbose) -> None:
     if install_agy:
         from sub_pool_client import _agy_install
@@ -98,11 +101,11 @@ def main(agy_args, setup, status, key_name, whoami, capacity, add_key, account, 
     if whoami:
         sys.exit(run_whoami(ANTIGRAVITY, key_name))
     if capacity:
-        sys.exit(run_capacity(ANTIGRAVITY, key_name))
+        sys.exit(run_capacity(ANTIGRAVITY, key_name, allow_degraded))
     if add_key:
         sys.exit(run_add_key(ANTIGRAVITY, add_key))
     code = asyncio.run(run_session(
-        ANTIGRAVITY, agy_args, account, agy_bin, verbose, key_name,
+        ANTIGRAVITY, agy_args, account, agy_bin, verbose, key_name, allow_degraded=allow_degraded,
     ))
     sys.exit(code)
 

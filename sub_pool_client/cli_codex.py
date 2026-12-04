@@ -49,6 +49,9 @@ from sub_pool_client._cli_provider import CODEX
               help="Show how many leases the key's sub-pool can hold at once, and how many are in use.")
 @click.option("--add-key", default=None, metavar="NAME",
               help="Save another API key under NAME (e.g. one per sub-pool).")
+@click.option("--allow-degraded", is_flag=True, envvar="SUB_POOL_ALLOW_DEGRADED",
+              help="Also lease accounts marked degraded (upstream throttling). "
+                   "Off by default: they answer slowly or stall.")
 @click.option("--account", default=None,
               help="Bind to a specific Codex account, skipping round-robin "
                    "order. Subject to the api key's strategy eligibility.")
@@ -56,7 +59,7 @@ from sub_pool_client._cli_provider import CODEX
               help="Override path to `codex` binary.")
 @click.option("--verbose", is_flag=True,
               help="Print swap / refresh events to stderr.")
-def main(codex_args, setup, status, key_name, whoami, capacity, add_key, account, codex_bin, verbose) -> None:
+def main(codex_args, setup, status, key_name, whoami, capacity, add_key, allow_degraded, account, codex_bin, verbose) -> None:
     if setup:
         sys.exit(run_setup(CODEX))
     if status:
@@ -64,11 +67,11 @@ def main(codex_args, setup, status, key_name, whoami, capacity, add_key, account
     if whoami:
         sys.exit(run_whoami(CODEX, key_name))
     if capacity:
-        sys.exit(run_capacity(CODEX, key_name))
+        sys.exit(run_capacity(CODEX, key_name, allow_degraded))
     if add_key:
         sys.exit(run_add_key(CODEX, add_key))
     code = asyncio.run(run_session(
-        CODEX, codex_args, account, codex_bin, verbose, key_name,
+        CODEX, codex_args, account, codex_bin, verbose, key_name, allow_degraded=allow_degraded,
     ))
     sys.exit(code)
 

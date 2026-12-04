@@ -390,7 +390,10 @@ def capacity_lines(d: dict) -> list[str]:
     n = d.get("accounts", 0)
     head = f"sub-pool {d.get('pool')!r} · {label}: {n} account{'s' if n != 1 else ''} available"
     if not n:
-        return [head + " — no account can take a lease right now"]
+        tail = (f" — {d['degraded']} marked degraded (throttled); --allow-degraded uses them"
+                if d.get("degraded") and not d.get("include_degraded")
+                else " — no account can take a lease right now")
+        return [head + tail]
     caps = d.get("max_leases") or []
     if caps == [0]:
         each = "no per-account limit"
@@ -406,14 +409,23 @@ def capacity_lines(d: dict) -> list[str]:
         lines.append(f"  max concurrent {d['limit']} · in use {d.get('active', 0)} · "
                      f"free {d.get('free', 0)}"
                      + (f" · {d['full_accounts']} account(s) full" if d.get("full_accounts") else ""))
+    if d.get("degraded"):
+        lines.append(
+            f"  {d['degraded']} account(s) marked degraded (throttled) — "
+            + ("counted above (--allow-degraded)" if d.get("include_degraded")
+               else "not counted; --allow-degraded uses them"))
     return lines
 
 
-async def _capacity(cfg: Config, kind: str, provider: str) -> list[str]:
+async def _capacity(cfg: Config, kind: str, provider: str,
+                    allow_degraded: bool = False) -> list[str]:
     async with httpx.AsyncClient(base_url=cfg.pool_url, headers=client_headers(kind),
                                  timeout=httpx.Timeout(15.0, connect=10.0)) as c:
         try:
-            r = await c.get("/credentials/capacity", params={"provider": provider},
+            params: dict[str, Any] = {"provider": provider}
+            if allow_degraded:
+                params["allow_degraded"] = "true"
+            r = await c.get("/credentials/capacity", params=params,
                             headers={"Authorization": f"Bearer {cfg.api_key}"})
         except httpx.HTTPError as e:
             return [f"✗ pool unreachable: {e}"]
@@ -426,13 +438,14 @@ async def _capacity(cfg: Config, kind: str, provider: str) -> list[str]:
     return capacity_lines(r.json())
 
 
-def run_capacity(provider: CliProvider, key_name: str | None = None) -> int:
+def run_capacity(provider: CliProvider, key_name: str | None = None,
+                 allow_degraded: bool = False) -> int:
     """`sp-* --capacity`: how many leases the key's sub-pool can hold at once
     for this provider, each account's cap, and how many are in use now."""
     cfg = _load_or_report(provider, key_name)
     if cfg is None:
         return 1
-    lines = asyncio.run(_capacity(cfg, f"sp-{provider.name}", provider.name))
+    lines = asyncio.run(_capacity(cfg, f"sp-{provider.name}", provider.name, allow_degraded))
     for line in lines:
         click.echo(line)
     return 1 if lines and lines[0].startswith(("✗", "?")) else 0
@@ -589,8 +602,11 @@ def commit_home_overlay(
 
 
 class PoolHTTP:
-    def __init__(self, cfg: Config, kind: str = "sp"):
+    def __init__(self, cfg: Config, kind: str = "sp", *, allow_degraded: bool = False):
         self._cfg = cfg
+        # Ask for accounts an operator marked degraded (upstream throttling)
+        # too, on the first lease and every swap. `--allow-degraded`.
+        self._allow_degraded = allow_degraded
         self._client = httpx.AsyncClient(
             base_url=cfg.pool_url,
             headers={"Authorization": f"Bearer {cfg.api_key}", **client_headers(kind)},
@@ -622,6 +638,8 @@ class PoolHTTP:
             body["user_id"] = user_id
         if required_model:
             body["required_model"] = required_model
+        if self._allow_degraded:
+            body["allow_degraded"] = True
         r = await self._send("POST", "/credentials/lease", json=body)
         r.raise_for_status()
         self._lease_rid.retire()
@@ -810,6 +828,7 @@ async def run_session(
     bin_override: str | None,
     verbose: bool,
     key_name: str | None = None,
+    allow_degraded: bool = False,
 ) -> int:
     cfg = _load_or_report(provider, key_name)
     if cfg is None:
@@ -856,7 +875,7 @@ async def run_session(
                 click.echo(f"[sp-{provider.name}] {e}", err=True)
                 return 2
 
-    pool = PoolHTTP(cfg, kind=f"sp-{provider.name}")
+    pool = PoolHTTP(cfg, kind=f"sp-{provider.name}", allow_degraded=allow_degraded)
     slog_holder: dict = {}
     slog = _session_log.SessionLog(
         _session_log.default_path(SP_ROOT, provider.name), provider.name,

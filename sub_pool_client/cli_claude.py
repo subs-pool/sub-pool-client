@@ -62,6 +62,9 @@ from sub_pool_client._cli_provider import CLAUDE
               help="Show how many leases the key's sub-pool can hold at once, and how many are in use.")
 @click.option("--add-key", default=None, metavar="NAME",
               help="Save another API key under NAME (e.g. one per sub-pool).")
+@click.option("--allow-degraded", is_flag=True, envvar="SUB_POOL_ALLOW_DEGRADED",
+              help="Also lease accounts marked degraded (upstream throttling). "
+                   "Off by default: they answer slowly or stall.")
 @click.option("--account", default=None,
               help="Bind to a specific account, skipping round-robin order. "
                    "Subject to the api key's strategy eligibility.")
@@ -69,7 +72,7 @@ from sub_pool_client._cli_provider import CLAUDE
               help="Override path to `claude` binary.")
 @click.option("--verbose", is_flag=True,
               help="Print swap / refresh events to stderr.")
-def main(claude_args, setup, status, key_name, whoami, capacity, add_key, account, claude_bin, verbose) -> None:
+def main(claude_args, setup, status, key_name, whoami, capacity, add_key, allow_degraded, account, claude_bin, verbose) -> None:
     if setup:
         sys.exit(run_setup(CLAUDE))
     if status:
@@ -77,11 +80,11 @@ def main(claude_args, setup, status, key_name, whoami, capacity, add_key, accoun
     if whoami:
         sys.exit(run_whoami(CLAUDE, key_name))
     if capacity:
-        sys.exit(run_capacity(CLAUDE, key_name))
+        sys.exit(run_capacity(CLAUDE, key_name, allow_degraded))
     if add_key:
         sys.exit(run_add_key(CLAUDE, add_key))
     code = asyncio.run(run_session(
-        CLAUDE, claude_args, account, claude_bin, verbose, key_name,
+        CLAUDE, claude_args, account, claude_bin, verbose, key_name, allow_degraded=allow_degraded,
     ))
     sys.exit(code)
 
