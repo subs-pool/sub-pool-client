@@ -384,6 +384,60 @@ def run_whoami(provider: CliProvider, key_name: str | None = None) -> int:
     return 0
 
 
+def capacity_lines(d: dict) -> list[str]:
+    """Render a /credentials/capacity body."""
+    label = d.get("provider", "?")
+    n = d.get("accounts", 0)
+    head = f"sub-pool {d.get('pool')!r} · {label}: {n} account{'s' if n != 1 else ''} available"
+    if not n:
+        return [head + " — no account can take a lease right now"]
+    caps = d.get("max_leases") or []
+    if caps == [0]:
+        each = "no per-account limit"
+    else:
+        shown = ["no limit" if c == 0 else str(c) for c in caps]
+        each = f"each up to {' / '.join(shown)} concurrent lease{'s' if caps != [1] else ''}"
+        if d.get("default_max_leases") is not None:
+            each += f" (default {d['default_max_leases']})"
+    lines = [head, f"  {each}"]
+    if d.get("limit") is None:
+        lines.append(f"  in use {d.get('active', 0)} · max concurrent: unlimited")
+    else:
+        lines.append(f"  max concurrent {d['limit']} · in use {d.get('active', 0)} · "
+                     f"free {d.get('free', 0)}"
+                     + (f" · {d['full_accounts']} account(s) full" if d.get("full_accounts") else ""))
+    return lines
+
+
+async def _capacity(cfg: Config, kind: str, provider: str) -> list[str]:
+    async with httpx.AsyncClient(base_url=cfg.pool_url, headers=client_headers(kind),
+                                 timeout=httpx.Timeout(15.0, connect=10.0)) as c:
+        try:
+            r = await c.get("/credentials/capacity", params={"provider": provider},
+                            headers={"Authorization": f"Bearer {cfg.api_key}"})
+        except httpx.HTTPError as e:
+            return [f"✗ pool unreachable: {e}"]
+    if r.status_code == 404:
+        return ["? the pool is too old for --capacity"]
+    if r.status_code in (401, 403):
+        return ["✗ key rejected (revoked, expired or wrong)"]
+    if r.status_code >= 400:
+        return [f"✗ HTTP {r.status_code}"]
+    return capacity_lines(r.json())
+
+
+def run_capacity(provider: CliProvider, key_name: str | None = None) -> int:
+    """`sp-* --capacity`: how many leases the key's sub-pool can hold at once
+    for this provider, each account's cap, and how many are in use now."""
+    cfg = _load_or_report(provider, key_name)
+    if cfg is None:
+        return 1
+    lines = asyncio.run(_capacity(cfg, f"sp-{provider.name}", provider.name))
+    for line in lines:
+        click.echo(line)
+    return 1 if lines and lines[0].startswith(("✗", "?")) else 0
+
+
 # ============================================================ session dir
 
 

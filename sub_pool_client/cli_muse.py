@@ -35,7 +35,7 @@ import sys
 import click
 
 from sub_pool_client._cli_core import (
-    run_add_key, run_session, run_setup, run_status, run_whoami,
+    run_add_key, run_session, run_setup, run_status, run_whoami, run_capacity,
 )
 from sub_pool_client._cli_provider import MUSE
 
@@ -51,6 +51,8 @@ from sub_pool_client._cli_provider import MUSE
               help="Use the API key saved under NAME in cli.toml (see --add-key).")
 @click.option("--whoami", is_flag=True,
               help="Show each configured key's sub-pool and whether it can lease from here.")
+@click.option("--capacity", is_flag=True,
+              help="Show how many leases the key's sub-pool can hold at once, and how many are in use.")
 @click.option("--add-key", default=None, metavar="NAME",
               help="Save another API key under NAME (e.g. one per sub-pool).")
 @click.option("--account", default=None,
@@ -60,13 +62,15 @@ from sub_pool_client._cli_provider import MUSE
               help="Override path to `muse` binary.")
 @click.option("--verbose", is_flag=True,
               help="Print lease / quota events to stderr.")
-def main(muse_args, setup, status, key_name, whoami, add_key, account, muse_bin, verbose) -> None:
+def main(muse_args, setup, status, key_name, whoami, capacity, add_key, account, muse_bin, verbose) -> None:
     if setup:
         sys.exit(run_setup(MUSE))
     if status:
         sys.exit(run_status(MUSE, key_name))
     if whoami:
         sys.exit(run_whoami(MUSE, key_name))
+    if capacity:
+        sys.exit(run_capacity(MUSE, key_name))
     if add_key:
         sys.exit(run_add_key(MUSE, add_key))
     code = asyncio.run(run_session(

@@ -46,6 +46,7 @@ from sub_pool_client._cli_core import (
     run_setup,
     run_status,
     run_whoami,
+    run_capacity,
 )
 from sub_pool_client._cli_provider import ANTIGRAVITY
 
@@ -61,6 +62,8 @@ from sub_pool_client._cli_provider import ANTIGRAVITY
               help="Use the API key saved under NAME in cli.toml (see --add-key).")
 @click.option("--whoami", is_flag=True,
               help="Show each configured key's sub-pool and whether it can lease from here.")
+@click.option("--capacity", is_flag=True,
+              help="Show how many leases the key's sub-pool can hold at once, and how many are in use.")
 @click.option("--add-key", default=None, metavar="NAME",
               help="Save another API key under NAME (e.g. one per sub-pool).")
 @click.option("--account", default=None,
@@ -71,7 +74,7 @@ from sub_pool_client._cli_provider import ANTIGRAVITY
               help="Install agy from Google's release to ~/.local/bin if it isn't installed, then exit.")
 @click.option("--verbose", is_flag=True,
               help="Print lease / quota events to stderr.")
-def main(agy_args, setup, status, key_name, whoami, add_key, account, agy_bin,
+def main(agy_args, setup, status, key_name, whoami, capacity, add_key, account, agy_bin,
          install_agy, verbose) -> None:
     if install_agy:
         from sub_pool_client import _agy_install
@@ -94,6 +97,8 @@ def main(agy_args, setup, status, key_name, whoami, add_key, account, agy_bin,
         sys.exit(run_status(ANTIGRAVITY, key_name))
     if whoami:
         sys.exit(run_whoami(ANTIGRAVITY, key_name))
+    if capacity:
+        sys.exit(run_capacity(ANTIGRAVITY, key_name))
     if add_key:
         sys.exit(run_add_key(ANTIGRAVITY, add_key))
     code = asyncio.run(run_session(
