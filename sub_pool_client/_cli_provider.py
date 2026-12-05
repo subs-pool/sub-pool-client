@@ -309,6 +309,27 @@ def _resolve_agy(configured: str) -> str:
         raise RuntimeError(str(e)) from None
 
 
+def _print_flag(args: tuple[str, ...]) -> bool:
+    """`-p` / `--print` before any `--`: the one-shot mode of claude, grok
+    and agy."""
+    for a in args:
+        if a == "--":
+            return False
+        if a in ("-p", "--print") or a.startswith("--print="):
+            return True
+    return False
+
+
+def _exec_subcommand(args: tuple[str, ...]) -> bool:
+    """A non-TUI subcommand (`exec`, `e`, `review`) of codex / muse."""
+    for a in args:
+        if a == "--":
+            return False
+        if a in ("exec", "e", "review"):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class MitmSpec:
     """Run the CLI behind `_mitm_proxy.MitmProxy`: it gets a placeholder
@@ -409,6 +430,21 @@ class CliProvider:
     # configured binary (name or path) -> the one to run; raises RuntimeError
     # with a message for the user when there's none. None: run it as given.
     resolve_bin: Callable[[str], str] | None = None
+    # args -> whether they run the CLI's one-shot / scripted mode rather than
+    # its TUI. Such a run is never leased as interactive (see is_interactive).
+    scripted_args: Callable[[tuple[str, ...]], bool] = _print_flag
+
+
+def is_interactive(provider: "CliProvider", args: tuple[str, ...]) -> bool:
+    """A person at a terminal running the CLI's TUI: stdin and stdout are
+    both terminals and the args don't ask for the one-shot mode. Such a
+    lease sits outside the account's concurrent-lease cap on the pool, which
+    is there for scripted bursts — so anything uncertain counts as scripted."""
+    try:
+        tty = sys.stdin.isatty() and sys.stdout.isatty()
+    except Exception:  # noqa: BLE001 — a stream without isatty() is no terminal
+        return False
+    return bool(tty) and not provider.scripted_args(tuple(args))
 
 
 CLAUDE = CliProvider(
@@ -444,6 +480,7 @@ CODEX = CliProvider(
     lease_body_extras={"provider": "codex"},
     write_credentials=_write_codex_auth,
     usage=_usage.CodexCliUsage,
+    scripted_args=_exec_subcommand,
 )
 
 
@@ -500,6 +537,7 @@ MUSE = CliProvider(
         origin_of=_muse_origin,
         quota_exhausted=_muse_quota_body,
     ),
+    scripted_args=_exec_subcommand,
 )
 
 

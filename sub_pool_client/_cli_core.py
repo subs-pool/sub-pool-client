@@ -30,7 +30,7 @@ from sub_pool_client import (
     _api_proxy, _auth_watch, _cred_guard, _mitm_proxy, _session_log, _sessions, _usage,
 )
 from sub_pool_client._client_id import client_version
-from sub_pool_client._cli_provider import ACCOUNT_VERIFICATION_CODE, CliProvider
+from sub_pool_client._cli_provider import ACCOUNT_VERIFICATION_CODE, CliProvider, is_interactive
 from sub_pool_client._health_watcher import HealthWatcher
 from sub_pool_client._shared import (
     POOL_ENV_VARS,
@@ -602,8 +602,12 @@ def commit_home_overlay(
 
 
 class PoolHTTP:
-    def __init__(self, cfg: Config, kind: str = "sp", *, allow_degraded: bool = False):
+    def __init__(self, cfg: Config, kind: str = "sp", *, allow_degraded: bool = False,
+                 interactive: bool = False):
         self._cfg = cfg
+        # A person at the CLI's TUI (see _cli_provider.is_interactive): the
+        # pool leaves such leases out of its per-account concurrent cap.
+        self._interactive = interactive
         # Ask for accounts an operator marked degraded (upstream throttling)
         # too, on the first lease and every swap. `--allow-degraded`.
         self._allow_degraded = allow_degraded
@@ -640,6 +644,8 @@ class PoolHTTP:
             body["required_model"] = required_model
         if self._allow_degraded:
             body["allow_degraded"] = True
+        if self._interactive:
+            body["interactive"] = True
         r = await self._send("POST", "/credentials/lease", json=body)
         r.raise_for_status()
         self._lease_rid.retire()
@@ -875,7 +881,9 @@ async def run_session(
                 click.echo(f"[sp-{provider.name}] {e}", err=True)
                 return 2
 
-    pool = PoolHTTP(cfg, kind=f"sp-{provider.name}", allow_degraded=allow_degraded)
+    interactive = is_interactive(provider, prompt_args)
+    pool = PoolHTTP(cfg, kind=f"sp-{provider.name}", allow_degraded=allow_degraded,
+                    interactive=interactive)
     slog_holder: dict = {}
     slog = _session_log.SessionLog(
         _session_log.default_path(SP_ROOT, provider.name), provider.name,
@@ -884,7 +892,7 @@ async def run_session(
     slog_token = _session_log.CURRENT.set(slog)
     slog.start(
         client_version=client_version(), bin_path=bin_path, args=prompt_args,
-        interactive=not any(a in ("-p", "--print") for a in prompt_args),
+        interactive=interactive,
         watch_output=_auth_watch.should_watch(),
         others=_session_log.other_sessions(provider.name),
         stripped_env=sorted(k for k in (*provider.bypass_env_vars, *POOL_ENV_VARS)
