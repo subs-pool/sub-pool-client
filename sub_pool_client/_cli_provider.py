@@ -12,15 +12,28 @@ needs to change.
 """
 from __future__ import annotations
 
+import copy
 import datetime
 import json
+import logging
 import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import click
+
 from sub_pool_client import _cred_guard, _usage
+from sub_pool_client._shared import (
+    CLAUDE_ACCOUNT_ID_KEYS,
+    claude_home_lock,
+    restore_claude_config,
+    snapshot_claude_config,
+    sync_claude_config,
+)
+
+log = logging.getLogger(__name__)
 
 
 def _write_claude_credentials(path: Path, lease: dict) -> None:
@@ -43,7 +56,18 @@ def _write_claude_credentials(path: Path, lease: dict) -> None:
             "subscriptionType": (lease.get("subscription_type") or "claude_max"),
         },
     }
-    _atomic_write_json(path, payload)
+    # Write `.claude.json` before `.credentials.json` so a config write failure
+    # leaves the previous account's credentials untouched on disk; if the
+    # credential write itself fails after `.claude.json` was modified, roll
+    # `.claude.json` back to its prior state.
+    claude_snap = snapshot_claude_config(path.parent)
+    claude_changed = sync_claude_config(path.parent, lease)
+    try:
+        _atomic_write_json(path, payload)
+    except BaseException:
+        if claude_changed:
+            restore_claude_config(path.parent, claude_snap)
+        raise
 
 
 def _write_grok_auth(path: Path, lease: dict) -> None:
@@ -199,10 +223,226 @@ def _seed_claude_home(home: Path) -> None:
     claude_json = home / ".claude.json"
     if claude_json.exists():
         return
-    _atomic_write_json(claude_json, {
-        "hasCompletedOnboarding": True,
-        "lastOnboardingVersion": "2.1.144",
-    })
+    with claude_home_lock(home):
+        if claude_json.exists():
+            return
+        _atomic_write_json(claude_json, {
+            "hasCompletedOnboarding": True,
+            "lastOnboardingVersion": "2.1.144",
+        })
+
+
+_CLAUDE_HOME_STRIP_KEYS = (*CLAUDE_ACCOUNT_ID_KEYS, "oauthAccount")
+# Container dicts in `.claude.json` whose children are independent entries
+# (so deleting the whole container in one session still preserves entries added
+# or edited concurrently by another session without resurrecting untouched ones).
+_CLAUDE_JSON_CONTAINER_KEYS = frozenset({"projects", "mcpServers"})
+# Sentinel stored in `_CLAUDE_SESSION_BASES` when an existing `home/.claude.json`
+# could not be read at session start: on exit we must NOT guess a `{}` baseline
+# and overwrite shared user preferences with defaults written by `claude`.
+_BASE_UNAVAILABLE = object()
+# Baseline snapshot of `session_dir/.claude.json` captured when each session
+# starts, keyed by resolved `session_dir`. Used on exit to compute a 3-way
+# merge so only changes actually made by this session (including deletions) are
+# persisted, and untouched fields never overwrite a sibling session's edits.
+_CLAUDE_SESSION_BASES: dict[Path, Any] = {}
+
+
+def _prune_stale_session_bases() -> None:
+    if len(_CLAUDE_SESSION_BASES) <= 64:
+        return
+    for p in [k for k in _CLAUDE_SESSION_BASES if not k.exists()]:
+        _CLAUDE_SESSION_BASES.pop(p, None)
+
+
+def _merge_json_changes(
+    base: dict[str, Any],
+    current: dict[str, Any],
+    updated: dict[str, Any],
+    *,
+    _top_level: bool = True,
+) -> dict[str, Any]:
+    """Three-way merge of changes in `updated` relative to `base` onto `current`.
+
+    - Keys unchanged between `base` and `updated` keep whatever `current` holds.
+    - Keys added in `updated` are added (or recursively merged if both `current`
+      and `updated` hold dicts).
+    - Keys modified in `updated` are applied (recursively for dicts; for
+      top-level container maps deleted in `current`, only entries actually
+      modified/added in `updated` are kept so untouched entries stay deleted).
+    - Keys deleted in `updated` are removed from `current` (for top-level
+      container maps like `mcpServers`/`projects`, concurrently-added sibling
+      entries in `current` are preserved).
+    """
+    result = dict(current)
+    for key in set(base) | set(updated):
+        in_base = key in base
+        in_updated = key in updated
+        if in_base and in_updated:
+            b_val, u_val = base[key], updated[key]
+            if u_val == b_val:
+                continue
+            c_val = result.get(key)
+            if (isinstance(b_val, dict)
+                    and isinstance(c_val, dict)
+                    and isinstance(u_val, dict)):
+                result[key] = _merge_json_changes(b_val, c_val, u_val, _top_level=False)
+            elif (_top_level and key in _CLAUDE_JSON_CONTAINER_KEYS
+                    and key not in result
+                    and isinstance(b_val, dict) and isinstance(u_val, dict)):
+                merged_sub = _merge_json_changes(b_val, {}, u_val, _top_level=False)
+                if merged_sub:
+                    result[key] = merged_sub
+            else:
+                result[key] = copy.deepcopy(u_val)
+        elif not in_base and in_updated:
+            u_val = updated[key]
+            c_val = result.get(key)
+            if isinstance(c_val, dict) and isinstance(u_val, dict):
+                result[key] = _merge_json_changes({}, c_val, u_val, _top_level=False)
+            else:
+                result[key] = copy.deepcopy(u_val)
+        else:
+            b_val = base[key]
+            c_val = result.get(key)
+            if (_top_level and key in _CLAUDE_JSON_CONTAINER_KEYS
+                    and isinstance(b_val, dict) and isinstance(c_val, dict)):
+                pruned = _merge_json_changes(b_val, c_val, {}, _top_level=False)
+                if pruned:
+                    result[key] = pruned
+                else:
+                    result.pop(key, None)
+            else:
+                result.pop(key, None)
+    return result
+
+
+def _init_claude_session(home: Path, session_dir: Path) -> None:
+    """Materialize a per-session `.claude.json` copied from `home`, stripped of
+    account-scoped fields (`userID`, `machineID`, `oauthAccount`).
+
+    `.claude.json` is intentionally NOT symlinked from `home` so concurrent
+    sessions on different leased accounts never overwrite each other's `userID`
+    and `machineID`. User preferences, onboarding flags and Harbor's
+    `mcpServers` are inherited from `home/.claude.json`, and
+    `_write_claude_credentials` then stamps the leased account's fixed ID pair
+    into the session copy.
+    """
+    src = home / ".claude.json"
+    data: dict[str, Any] = {}
+    base_captured = True
+    with claude_home_lock(home):
+        if src.exists():
+            try:
+                loaded = json.loads(src.read_text())
+                if isinstance(loaded, dict):
+                    data = loaded
+                else:
+                    log.warning("%s is not a JSON object while initializing session", src)
+                    base_captured = False
+            except (OSError, ValueError) as e:
+                log.warning("failed to read %s while initializing session: %s", src, e)
+                base_captured = False
+    for key in _CLAUDE_HOME_STRIP_KEYS:
+        data.pop(key, None)
+    _prune_stale_session_bases()
+    _CLAUDE_SESSION_BASES[session_dir.resolve()] = (
+        copy.deepcopy(data) if base_captured else _BASE_UNAVAILABLE
+    )
+    _atomic_write_json(session_dir / ".claude.json", data)
+
+
+def _commit_claude_session(session_dir: Path, home: Path) -> Path | None:
+    """Persist only the non-identity `.claude.json` changes this session made
+    (including deletions) back to `home/.claude.json`, while keeping
+    per-account fields (`userID`, `machineID`, `oauthAccount`) strictly out of
+    the shared file.
+
+    Returns `session_dir/.claude.json` when this session had unsaved changes
+    that could not be written to `home/.claude.json` (so the caller preserves
+    the session copy for recovery and warns the user), or `None` otherwise.
+    """
+    base = _CLAUDE_SESSION_BASES.pop(session_dir.resolve(), None)
+    src = session_dir / ".claude.json"
+    if not src.exists() or src.is_symlink():
+        return None
+    try:
+        session_data = json.loads(src.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(session_data, dict):
+        return None
+    for key in _CLAUDE_HOME_STRIP_KEYS:
+        session_data.pop(key, None)
+
+    if base is _BASE_UNAVAILABLE:
+        log.warning(
+            "skipping %s commit: initial shared config could not be read at session start",
+            home / ".claude.json",
+        )
+        return None
+
+    has_changes = base is None or session_data != base
+    dst = home / ".claude.json"
+    try:
+        with claude_home_lock(home):
+            home_data: dict[str, Any] = {}
+            had_identity = False
+            if dst.exists():
+                try:
+                    loaded = json.loads(dst.read_text())
+                except (OSError, ValueError) as e:
+                    log.warning(
+                        "failed to read %s during session commit (%s); "
+                        "leaving shared config untouched",
+                        dst, e,
+                    )
+                    if has_changes:
+                        click.echo(
+                            f"[sp-claude] warning: failed to read {dst} ({e}); "
+                            "leaving shared config untouched",
+                            err=True,
+                        )
+                        return src
+                    return None
+                if not isinstance(loaded, dict):
+                    log.warning(
+                        "%s is not a JSON object during session commit; "
+                        "leaving shared config untouched",
+                        dst,
+                    )
+                    if has_changes:
+                        click.echo(
+                            f"[sp-claude] warning: {dst} is not a JSON object; "
+                            "leaving shared config untouched",
+                            err=True,
+                        )
+                        return src
+                    return None
+                home_data = loaded
+            for key in _CLAUDE_HOME_STRIP_KEYS:
+                if key in home_data:
+                    had_identity = True
+                    home_data.pop(key, None)
+
+            merged = _merge_json_changes(
+                base if isinstance(base, dict) else {},
+                home_data,
+                session_data,
+            )
+
+            if had_identity or merged != home_data or not dst.exists():
+                _atomic_write_json(dst, merged)
+            return None
+    except OSError as e:
+        log.warning("failed to save %s during session commit: %s", dst, e)
+        if has_changes:
+            click.echo(
+                f"[sp-claude] warning: failed to save .claude.json changes to {dst}: {e}",
+                err=True,
+            )
+            return src
+        return None
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -381,6 +621,15 @@ class CliProvider:
     # symlinks get laid down. Used by Claude to seed a no-onboarding
     # `.claude.json`; Codex doesn't need it.
     init_home: Callable[[Path], None] | None = None
+    # Optional per-session hook called by `setup_session_dir` after symlinking
+    # shared entries from `home`. Used by Claude to copy `.claude.json` into
+    # `session_dir` as a per-session file (so each account carries its own
+    # `userID` and `machineID`).
+    init_session: Callable[[Path, Path], None] | None = None
+    # Optional exit hook called by `commit_session_to_home` to merge
+    # non-identity per-session config back into `home`. May return a `Path`
+    # inside `session_dir` to keep on disk when unsaved edits failed to write.
+    commit_session: Callable[[Path, Path], Path | None] | None = None
     # Builds the per-session usage collector from the passthrough args (see
     # `_usage.SessionUsage`); its tally rides on the session's final release.
     # None: the provider reports no usage.
@@ -452,7 +701,7 @@ CLAUDE = CliProvider(
     default_bin="claude",
     config_dir_env="CLAUDE_CONFIG_DIR",
     cred_filename=".credentials.json",
-    cred_skip_prefixes=(".credentials",),
+    cred_skip_prefixes=(".credentials", ".claude.json"),
     home_subdir="claude-home",
     bypass_env_vars=(
         "ANTHROPIC_API_KEY",
@@ -462,6 +711,8 @@ CLAUDE = CliProvider(
     lease_body_extras={},
     write_credentials=_write_claude_credentials,
     init_home=_seed_claude_home,
+    init_session=_init_claude_session,
+    commit_session=_commit_claude_session,
     usage=_usage.ClaudeCliUsage,
     inspect_credentials=_cred_guard.inspect_claude_credentials,
     credential_problem=_cred_guard.claude_credential_problem,

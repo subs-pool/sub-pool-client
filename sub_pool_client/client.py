@@ -71,8 +71,11 @@ from sub_pool_client._shared import (
     locked_meta,
     next_refresh_sleep,
     release_lease,
+    restore_claude_config,
     shared_dir,
+    snapshot_claude_config,
     sweep_stale_dirs_once,
+    sync_claude_config,
     token_is_stale,
     write_credentials,
 )
@@ -312,6 +315,7 @@ class PooledClient(ClaudeSDKClient):
                         "MissingBundle",
                         "lease response did not include a credentials bundle",
                     )
+                sync_claude_config(self._dir, lease)
                 write_credentials(self._dir, bundle)
                 self._lease_id = new_lease_id
                 self._lease_account = lease.get("account")
@@ -678,7 +682,14 @@ class PooledClient(ClaudeSDKClient):
         committed = False
         try:
             async with locked_meta(self._dir) as meta:
-                write_credentials(self._dir, bundle)
+                claude_snap = snapshot_claude_config(self._dir)
+                claude_changed = sync_claude_config(self._dir, lease)
+                try:
+                    write_credentials(self._dir, bundle)
+                except BaseException:
+                    if claude_changed:
+                        restore_claude_config(self._dir, claude_snap)
+                    raise
                 meta.lease_id = new_lease_id
                 meta.account = new_account
                 meta.account_id = new_account_id

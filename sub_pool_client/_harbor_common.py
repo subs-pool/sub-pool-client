@@ -153,8 +153,14 @@ exec "$sp_codex" --codex-bin "$direct" -- "$@"
 
 def merge_claude_mcp(src: Path, home: Path) -> None:
     """Merge `mcpServers` from Harbor's .claude.json into the pool home's,
-    seeding the pool home first so onboarding state is still in place."""
+    seeding the pool home first so onboarding state is still in place.
+
+    Acquires the same `claude_home_lock(home)` used by `sp-claude`'s session
+    init/commit so concurrent session exits cannot overwrite Harbor's entries.
+    """
     from sub_pool_client._cli_provider import CLAUDE
+    from sub_pool_client._shared import claude_home_lock
+
     home.mkdir(parents=True, exist_ok=True)
     if CLAUDE.init_home is not None:
         CLAUDE.init_home(home)
@@ -165,17 +171,31 @@ def merge_claude_mcp(src: Path, home: Path) -> None:
     if not isinstance(theirs, dict) or not theirs:
         return
     dst = home / ".claude.json"
-    try:
-        ours = json.loads(dst.read_text()) if dst.exists() else {}
-    except ValueError:
-        ours = {}
-    if not isinstance(ours, dict):
-        ours = {}
-    servers = ours.get("mcpServers") if isinstance(ours.get("mcpServers"), dict) else {}
-    ours["mcpServers"] = {**servers, **theirs}
-    tmp = dst.with_name(dst.name + ".tmp")
-    tmp.write_text(json.dumps(ours, indent=2))
-    os.replace(tmp, dst)
+    with claude_home_lock(home):
+        if dst.exists():
+            try:
+                ours = json.loads(dst.read_text())
+            except (OSError, ValueError):
+                return
+            if not isinstance(ours, dict):
+                return
+        else:
+            ours = {}
+        servers = ours.get("mcpServers") if isinstance(ours.get("mcpServers"), dict) else {}
+        ours["mcpServers"] = {**servers, **theirs}
+        tmp = dst.with_name(dst.name + ".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(ours, indent=2))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, dst)
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised inside the sandbox

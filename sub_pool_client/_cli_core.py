@@ -489,7 +489,7 @@ def _merge_into(src: Path, dst: Path) -> None:
 
 def commit_session_to_home(
     session_dir: Path, home: Path, provider: CliProvider,
-) -> None:
+) -> Path | None:
     """Persist anything the spawned CLI wrote into `session_dir` back
     into the persistent `home`.
 
@@ -498,10 +498,12 @@ def commit_session_to_home(
     per-session and must never leak (would persist a stale token).
 
     Best-effort — IO failures suppressed; shutdown must remain
-    unblockable.
+    unblockable. Returns a `Path` inside `session_dir` to preserve for user
+    recovery when provider-specific config persistence fails with unsaved
+    edits, or `None` when the session directory can be removed completely.
     """
     if not session_dir.exists():
-        return
+        return None
     home.mkdir(parents=True, exist_ok=True)
     for entry in session_dir.iterdir():
         if _is_per_session(entry.name, provider.cred_skip_prefixes):
@@ -516,6 +518,52 @@ def commit_session_to_home(
                 shutil.copy2(entry, dst, follow_symlinks=True)
         except Exception:  # noqa: BLE001
             pass
+    if provider.commit_session is not None:
+        try:
+            return provider.commit_session(session_dir, home)
+        except Exception as e:  # noqa: BLE001
+            log.warning("session config commit failed for %s: %s", provider.name, e)
+            click.echo(
+                f"[sp-{provider.name}] warning: failed to save session config ({e})",
+                err=True,
+            )
+            return None
+    return None
+
+
+def _cleanup_session_root(
+    session_root: Path, session_dir: Path, provider: CliProvider,
+    preserved: Path | None,
+) -> None:
+    """Remove `session_root`, or — when `preserved` points to an unsaved config
+    file that failed to persist — scrub credentials and everything else while
+    keeping only `preserved` so the user can recover their edits without needing
+    extra disk space (safe even under ENOSPC)."""
+    if preserved is None or not preserved.exists():
+        shutil.rmtree(session_root, ignore_errors=True)
+        return
+    try:
+        keep = preserved.resolve()
+    except OSError:
+        keep = preserved
+    for entry in list(session_dir.iterdir()):
+        try:
+            if not entry.is_symlink() and entry.resolve() == keep:
+                continue
+        except OSError:
+            if entry == preserved:
+                continue
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        except OSError:
+            pass
+    click.echo(
+        f"[sp-{provider.name}] warning: kept unsaved session config at {preserved}",
+        err=True,
+    )
 
 
 def setup_session_dir(
@@ -550,6 +598,8 @@ def setup_session_dir(
             else:
                 target.unlink()
         os.symlink(entry.resolve(), target)
+    if provider.init_session is not None:
+        provider.init_session(home, session_dir)
 
 
 def build_home_overlay(root: Path, real_home: Path, subpath: tuple[str, ...]) -> Path:
@@ -1434,13 +1484,14 @@ async def run_session(
                     with suppress(Exception):
                         await mitm.aclose()
         finally:
+            preserved: Path | None = None
             with suppress(Exception):
-                commit_session_to_home(session_dir, home_dir, provider)
+                preserved = commit_session_to_home(session_dir, home_dir, provider)
             if provider.home_overlay:
                 with suppress(Exception):
                     commit_home_overlay(session_root, real_home,
                                         provider.home_overlay, overlay_since)
-            shutil.rmtree(session_root, ignore_errors=True)
+            _cleanup_session_root(session_root, session_dir, provider, preserved)
             if ca_dir is not None:
                 shutil.rmtree(ca_dir, ignore_errors=True)
         # A child killed by signal N reports -N; exit as a shell would (128+N),
@@ -1540,8 +1591,15 @@ async def _refresh_once(
         _session_log.emit("token_refresh", result="dropped_swapped")
         return False
     merged = {**current["lease"], **new}
+    try:
+        provider.write_credentials(session_dir / provider.cred_filename, merged)
+    except Exception as e:  # noqa: BLE001
+        if verbose:
+            log.info("credential write after token refresh failed: %s", e)
+        _session_log.emit("token_refresh", result="write_failed",
+                          **_session_log.error_fields(e))
+        return False
     current["lease"] = merged
-    provider.write_credentials(session_dir / provider.cred_filename, merged)
     _session_log.emit(
         "token_refresh", result="ok",
         expires_in_s=round(float(merged.get("token_expires_at") or 0) - time.time()),

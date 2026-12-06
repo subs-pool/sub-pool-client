@@ -25,6 +25,7 @@ the next tick.
 """
 from __future__ import annotations
 
+from contextlib import suppress
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -97,7 +98,13 @@ async def swap_credentials(
     # === Sync block — no await between disk write and current update.
     # Write disk first so a `write_credentials` exception leaves the
     # caller's view (`current`) consistent with what's actually on disk.
-    provider.write_credentials(session_dir / provider.cred_filename, new_lease)
+    try:
+        provider.write_credentials(session_dir / provider.cred_filename, new_lease)
+    except BaseException:
+        # Release the unused replacement lease so a disk failure doesn't leak it.
+        with suppress(Exception):
+            await pool.release(new_lease["lease_id"])
+        raise
     current["lease"] = new_lease
     # === End sync block.
 

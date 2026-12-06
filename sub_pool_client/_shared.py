@@ -30,12 +30,14 @@ Coordination rules:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import hashlib
 import json
 import logging
 import os
 import random
+import re
 import shutil
 import time
 import uuid
@@ -513,6 +515,192 @@ def write_credentials(dir_: Path, bundle: dict) -> None:
     os.replace(tmp, p)
 
 
+# Claude Code validates `.claude.json`'s `userID` and `machineID` against
+# `/^[0-9a-f]{64}$/` and generates fresh random IDs when missing or malformed.
+CLAUDE_CLIENT_ID_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+# Keys in `.claude.json` that belong to one leased account and must never be
+# shared across accounts via `~/.sub-pool/claude-home/.claude.json`.
+CLAUDE_ACCOUNT_ID_KEYS = ("userID", "machineID")
+
+
+def claude_client_ids_from_lease(lease: dict) -> tuple[str | None, str | None]:
+    """Extract validated `(userID, machineID)` from a Claude lease envelope."""
+    uid = lease.get("claude_user_id")
+    mid = lease.get("claude_machine_id")
+    return (
+        uid if isinstance(uid, str) and CLAUDE_CLIENT_ID_RE.match(uid) else None,
+        mid if isinstance(mid, str) and CLAUDE_CLIENT_ID_RE.match(mid) else None,
+    )
+
+
+# Lockfile serializing all reads/writes of `home/.claude.json` (sp-claude
+# session init/commit and Harbor's `merge_claude_mcp`). Starts with
+# `.claude.json` so CLAUDE's `cred_skip_prefixes` skips it automatically.
+CLAUDE_HOME_LOCK_NAME = ".claude.json.sp-lock"
+
+
+@contextlib.contextmanager
+def claude_home_lock(home: Path):
+    """Exclusive cross-process lock around `home/.claude.json`."""
+    home.mkdir(parents=True, exist_ok=True)
+    lock_path = home / CLAUDE_HOME_LOCK_NAME
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def sync_claude_config(dir_: Path, lease: dict) -> bool:
+    """Stamp the leased account's fixed `userID` and `machineID` into
+    `dir_/.claude.json`, preserving all other keys (onboarding, mcpServers,
+    user prefs).
+
+    - Fails closed on unreadable or malformed JSON (only a genuinely missing
+      file starts from `{}`), so existing settings are never silently wiped.
+    - If `dir_/.claude.json` is a symlink, reads through it to inherit its
+      settings before atomically replacing the symlink with a per-session file
+      (leaving the symlink target untouched).
+    - Returns True iff `dir_/.claude.json` was written; False when the lease
+      carries neither ID or when the file is already a regular file with
+      matching IDs.
+    """
+    uid, mid = claude_client_ids_from_lease(lease)
+    if uid is None and mid is None:
+        return False
+    p = dir_ / ".claude.json"
+    is_link = p.is_symlink()
+    data: dict = {}
+    try:
+        raw = p.read_text()
+    except FileNotFoundError:
+        data = {}
+    else:
+        loaded = json.loads(raw)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{p} is not a JSON object")
+        data = loaded
+        if (not is_link
+                and (uid is None or data.get("userID") == uid)
+                and (mid is None or data.get("machineID") == mid)):
+            return False
+    if uid is not None:
+        data["userID"] = uid
+    if mid is not None:
+        data["machineID"] = mid
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, p)
+    return True
+
+
+def snapshot_claude_config(dir_: Path) -> tuple[str, object]:
+    """Capture the pre-swap identity state of `dir_/.claude.json` so a failed
+    credential write can roll back ONLY `userID` / `machineID` without
+    clobbering other settings saved concurrently by `claude`.
+
+    Distinguishes:
+      - `("missing", None)` — file genuinely absent before sync
+      - `("symlink", target_str)` — path was a symlink
+      - `("ids", {key: (present, value)})` — regular JSON object file
+      - `("unreadable", None)` — file could not be read/parsed (rollback is a
+        no-op; never delete or overwrite)
+    """
+    p = dir_ / ".claude.json"
+    if p.is_symlink():
+        try:
+            return "symlink", os.readlink(p)
+        except OSError:
+            return "unreadable", None
+    try:
+        raw = p.read_text()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "unreadable", None
+    try:
+        loaded = json.loads(raw)
+    except ValueError:
+        return "unreadable", None
+    if not isinstance(loaded, dict):
+        return "unreadable", None
+    return "ids", {
+        k: (k in loaded, loaded.get(k)) for k in CLAUDE_ACCOUNT_ID_KEYS
+    }
+
+
+def restore_claude_config(dir_: Path, snap: tuple[str, object]) -> None:
+    """Best-effort atomic rollback of `dir_/.claude.json`'s `userID` /
+    `machineID` to `snap`, preserving any other keys written concurrently.
+
+    Never truncates `dir_/.claude.json` in place and never deletes a file that
+    was unreadable or now contains user settings beyond `userID`/`machineID`.
+    """
+    kind, state = snap
+    p = dir_ / ".claude.json"
+    try:
+        if kind == "symlink" and isinstance(state, str):
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            try:
+                os.symlink(state, tmp)
+                os.replace(tmp, p)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
+            return
+        if kind not in ("missing", "ids"):
+            return
+        try:
+            current = json.loads(p.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(current, dict):
+            return
+        if kind == "missing":
+            for k in CLAUDE_ACCOUNT_ID_KEYS:
+                current.pop(k, None)
+            if not current:
+                p.unlink(missing_ok=True)
+                return
+        else:
+            assert isinstance(state, dict)
+            for k, (existed, val) in state.items():
+                if existed:
+                    current[k] = val
+                else:
+                    current.pop(k, None)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        try:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(current, f, indent=2)
+            os.replace(tmp, p)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
+    except OSError:
+        pass
+
+
 def read_credentials(dir_: Path) -> dict | None:
     """Read .credentials.json (CLI schema) and return our flat bundle
     shape. None if the file is missing / malformed."""
@@ -620,12 +808,16 @@ def sweep_stale_dirs(root: Path, max_age_s: float = STALE_DIR_AGE_S) -> None:
 __all__ = [
     "DEFAULT_ROOT",
     "Meta",
+    "claude_home_lock",
     "cleanup_dir",
     "dir_key",
     "locked_meta",
     "read_credentials",
     "read_codex_auth",
+    "restore_claude_config",
     "shared_dir",
+    "snapshot_claude_config",
+    "sync_claude_config",
     "write_codex_auth",
     "write_credentials",
 ]
