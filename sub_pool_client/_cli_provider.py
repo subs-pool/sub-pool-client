@@ -236,6 +236,75 @@ def _claude_account_blocked(line: str) -> str | None:
     return None
 
 
+_CLAUDE_QUOTA_PREFIXES = (
+    "you've hit your limit",
+    "you have reached your",
+    "usage limit reached",
+    "claude usage limit reached",
+    "5-hour limit",
+    "five-hour limit",
+    "weekly limit",
+)
+_CLAUDE_QUOTA_MARKERS = (
+    "429",
+    "rate_limit_error",
+    "rate limit",
+    "usage limit",
+    "hit your limit",
+    "too many requests",
+    "quota",
+)
+
+
+def _claude_quota_exhausted(line: str) -> bool:
+    """True when a Claude CLI output line signals upstream 429 / quota exhaustion.
+
+    Skips JSON `user`/`assistant` events and plain prose so model code or
+    discussion mentioning rate limits never triggers a false positive.
+    """
+    text = _ANSI_RE.sub("", line).strip()
+    if not text:
+        return False
+    if text.startswith("{"):
+        try:
+            event = json.loads(text)
+        except ValueError:
+            return False
+        if not isinstance(event, dict):
+            return False
+        etype = event.get("type")
+        if etype in ("user", "assistant"):
+            return False
+        if etype == "result" and event.get("is_error") is True:
+            payload = event.get("result")
+            if isinstance(payload, str):
+                low = _ANSI_RE.sub("", payload).lower().replace("’", "'")
+                return any(m in low for m in _CLAUDE_QUOTA_MARKERS)
+            return False
+        if etype == "error" or event.get("error_status", event.get("status")) == 429:
+            if event.get("error_status", event.get("status")) == 429:
+                return True
+            detail = event.get("error")
+            parts = []
+            if isinstance(detail, dict):
+                parts.extend(str(detail.get(k) or "") for k in ("type", "message"))
+            elif isinstance(detail, str):
+                parts.append(detail)
+            if isinstance(event.get("message"), str):
+                parts.append(event["message"])
+            low = _ANSI_RE.sub("", " ".join(parts)).lower().replace("’", "'")
+            return any(m in low for m in _CLAUDE_QUOTA_MARKERS)
+        return False
+
+    low = text.lower().replace("’", "'")
+    cleaned = low.lstrip(_PREFIX_NOISE)
+    if cleaned.startswith(_CLAUDE_QUOTA_PREFIXES):
+        return True
+    if cleaned.startswith(("api error", "error:")) and any(m in low for m in _CLAUDE_QUOTA_MARKERS):
+        return True
+    return False
+
+
 def _seed_claude_home(home: Path) -> None:
     """Pre-write a minimal `.claude.json` so Claude Code's first-run
     onboarding wizard does not appear inside the leased REPL.
@@ -754,6 +823,7 @@ CLAUDE = CliProvider(
     inspect_credentials=_cred_guard.inspect_claude_credentials,
     credential_problem=_cred_guard.claude_credential_problem,
     account_blocked=_claude_account_blocked,
+    quota_exhausted=_claude_quota_exhausted,
 )
 
 

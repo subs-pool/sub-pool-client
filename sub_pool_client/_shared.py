@@ -108,6 +108,55 @@ RELEASE_ATTEMPTS = 3
 # every account in its sub-pool. The child has its own leased credential.
 POOL_ENV_VARS = ("SUB_POOL_KEY", "SUB_POOL_URL", "SUB_POOL_KEY_NAME")
 NO_SWAP_ENV_VAR = "SUB_POOL_NO_SWAP"
+SWAP_MODE_ENV_VAR = "SUB_POOL_SWAP_MODE"
+VALID_SWAP_MODES = ("cold", "hot", "off")
+DEFAULT_COLD_CONTINUE_PROMPT = "Continue from where you left off."
+
+
+def resolve_swap_mode(
+    *,
+    swap_mode: str | None = None,
+    allow_swap: bool | None = None,
+    config_swap_mode: str | None = None,
+    config_no_swap: bool = False,
+    default_mode: str = "cold",
+) -> str:
+    """Resolve effective account-swap mode: 'cold' | 'hot' | 'off'.
+
+    Precedence (highest first):
+      1. Explicit `swap_mode` parameter (`cold`, `hot`, `off`).
+      2. Explicit `allow_swap` boolean (`False` -> `off`, `True` -> `default_mode`).
+      3. `SUB_POOL_SWAP_MODE` environment variable (when valid).
+      4. `SUB_POOL_NO_SWAP` environment flag (truthy -> `off`).
+      5. Persistent config `swap_mode` (when valid), else `no_swap = true` -> `off`.
+      6. `default_mode` ('cold' for Claude, 'hot' for other providers).
+    """
+    if swap_mode is not None:
+        norm = str(swap_mode).strip().lower()
+        if norm not in VALID_SWAP_MODES:
+            raise ValueError(
+                f"invalid swap_mode {swap_mode!r}; expected one of: {', '.join(VALID_SWAP_MODES)}"
+            )
+        if allow_swap is False and norm != "off":
+            raise ValueError("allow_account_swap=False cannot be combined with swap_mode!='off'")
+        return norm
+    if allow_swap is False:
+        return "off"
+    if allow_swap is True:
+        return default_mode
+
+    env_mode = (os.environ.get(SWAP_MODE_ENV_VAR) or "").strip().lower()
+    if env_mode in VALID_SWAP_MODES:
+        return env_mode
+    if env_flag(NO_SWAP_ENV_VAR, default=False):
+        return "off"
+
+    cfg_mode = (config_swap_mode or "").strip().lower()
+    if cfg_mode in VALID_SWAP_MODES:
+        return cfg_mode
+    if config_no_swap:
+        return "off"
+    return default_mode
 
 
 def env_flag(name: str, default: bool = False) -> bool:
@@ -430,6 +479,7 @@ def dir_key(
     required_model: str | None = None,
     required_features: list[str] | None = None,
     allow_account_swap: bool = True,
+    swap_mode: str | None = None,
 ) -> str:
     """Deterministic short hash. Same inputs → same shared dir → two
     concurrent PooledClient instances meet.
@@ -437,9 +487,8 @@ def dir_key(
     Everything that narrows which account the pool may pick or how the lease
     may mutate mid-session belongs here: a client asking for features X joining
     a lease issued without them would get an account the pool never checked for
-    X, and a client with `allow_account_swap=False` sharing a dir with a
-    swap-enabled leader would silently have its credentials rewritten onto a
-    different account mid-session."""
+    X, and clients with different swap policies (`cold` vs `hot` vs `off`) must
+    never share a credential directory."""
     parts = [
         provider or "claude",
         pool_url.rstrip("/"),
@@ -450,10 +499,13 @@ def dir_key(
     if required_features:
         # Appended only when set, so existing feature-less dirs keep their key.
         parts.append(",".join(sorted(set(required_features))))
-    if not allow_account_swap:
+    eff_mode = (swap_mode or ("cold" if allow_account_swap else "off")).strip().lower()
+    if eff_mode == "off" or not allow_account_swap:
         # Appended only when swap is disabled, so existing default dirs keep
         # their key while no-swap clients get an isolated lease and directory.
         parts.append("\x00no_swap")
+    elif eff_mode == "hot":
+        parts.append("\x00hot_swap")
     digest = hashlib.sha256("|".join(parts).encode()).hexdigest()
     return digest[:24]
 
@@ -1038,6 +1090,404 @@ def sweep_stale_dirs(root: Path, max_age_s: float = STALE_DIR_AGE_S) -> None:
                 os.close(fd)
         except Exception as e:  # noqa: BLE001
             log.debug("stale dir sweep skipped %s: %s", d, e)
+
+
+# ---- Claude cold-swap transcript handoff (rewrite sessionId to fresh UUID) --
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
+_RATE_LIMIT_OR_AUTH_RE = re.compile(
+    r"(?:rate[_ ]?limit|usage limit|hit your limit|quota|too many requests|\b429\b|"
+    r"authentication_error|oauth token has expired|invalid_grant|\b401\b|overloaded)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_rate_limit_or_auth_error(text: str | None) -> bool:
+    """True when an upstream/CLI error text indicates rate-limit, quota, or auth failure."""
+    return bool(text and _RATE_LIMIT_OR_AUTH_RE.search(text))
+
+
+def extract_session_id_from_line(line: str) -> str | None:
+    """Extract `session_id` from a Claude JSON/stream-json output line, if present."""
+    s = line.strip()
+    if not s or not s.startswith("{"):
+        return None
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return None
+    if isinstance(obj, dict):
+        sid = obj.get("session_id") or obj.get("sessionId")
+        if isinstance(sid, str) and _SESSION_ID_RE.match(sid.strip()):
+            return sid.strip()
+    return None
+
+
+def extract_cli_resume_session_id(args: tuple[str, ...]) -> str | None:
+    """Return an explicit `--resume <id>` / `-r <id>` value from CLI args, if any."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok in ("--resume", "-r"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                cand = args[i + 1].strip()
+                if _SESSION_ID_RE.match(cand):
+                    return cand
+            i += 2
+            continue
+        for prefix in ("--resume=", "-r="):
+            if tok.startswith(prefix):
+                cand = tok[len(prefix):].strip()
+                if _SESSION_ID_RE.match(cand):
+                    return cand
+        i += 1
+    return None
+
+
+def _jsonl_matches_cwd(path: Path, expected_cwd: str) -> bool | None:
+    """Return True if the JSONL's recorded `cwd` matches `expected_cwd`, False
+    if it records a different `cwd`, or None if no `cwd` field is present."""
+    try:
+        want = str(Path(expected_cwd).resolve())
+    except OSError:
+        want = expected_cwd.rstrip("/")
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for idx, raw in enumerate(f):
+                if idx >= 20:
+                    break
+                s = raw.strip()
+                if not s or not s.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                    try:
+                        got = str(Path(obj["cwd"]).resolve())
+                    except OSError:
+                        got = obj["cwd"].rstrip("/")
+                    return got == want
+    except OSError:
+        return None
+    return None
+
+
+def find_latest_claude_session_id(
+    *roots: Path, since: float = 0.0, cwd: str | None = None,
+) -> str | None:
+    """Locate the most recently modified top-level `<session_id>.jsonl` under
+    `<root>/projects/*/` across one or more Claude config roots.
+
+    Ignores nested `subagents/*.jsonl` files so only root conversation sessions
+    are returned. When `cwd` is given, rejects transcripts explicitly belonging
+    to a different working directory so concurrent `sp-claude` sessions in
+    different repos sharing `~/.sub-pool/claude-home` never hijack each other's
+    transcript."""
+    best_match_mtime = -1.0
+    best_match_sid: str | None = None
+    best_untagged_mtime = -1.0
+    best_untagged_sid: str | None = None
+    seen: set[Path] = set()
+    for root in roots:
+        if root is None:
+            continue
+        proj_dir = root / "projects"
+        try:
+            resolved_proj = proj_dir.resolve()
+        except OSError:
+            continue
+        if resolved_proj in seen or not resolved_proj.is_dir():
+            continue
+        seen.add(resolved_proj)
+        try:
+            subdirs = list(resolved_proj.iterdir())
+        except OSError:
+            continue
+        for sub in subdirs:
+            if not sub.is_dir():
+                continue
+            try:
+                entries = list(sub.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.suffix != ".jsonl" or not entry.is_file():
+                    continue
+                sid = entry.stem
+                if not _SESSION_ID_RE.match(sid):
+                    continue
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime < since:
+                    continue
+                if cwd:
+                    matched = _jsonl_matches_cwd(entry, cwd)
+                    if matched is False:
+                        continue
+                    if matched is True:
+                        if mtime > best_match_mtime:
+                            best_match_mtime = mtime
+                            best_match_sid = sid
+                        continue
+                if mtime > best_untagged_mtime:
+                    best_untagged_mtime = mtime
+                    best_untagged_sid = sid
+    return best_match_sid if best_match_sid is not None else best_untagged_sid
+
+
+def _rewrite_value_session_id(val: Any, old_sid: str, new_sid: str) -> Any:
+    """Recursively rewrite path segments referencing `old_sid` inside JSON values."""
+    if isinstance(val, str):
+        if old_sid in val:
+            if f"/{old_sid}/" in val:
+                val = val.replace(f"/{old_sid}/", f"/{new_sid}/")
+            if f"\\{old_sid}\\" in val:
+                val = val.replace(f"\\{old_sid}\\", f"\\{new_sid}\\")
+        return val
+    if isinstance(val, list):
+        return [_rewrite_value_session_id(x, old_sid, new_sid) for x in val]
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            if k in ("sessionId", "session_id") and v == old_sid:
+                out[k] = new_sid
+            else:
+                out[k] = _rewrite_value_session_id(v, old_sid, new_sid)
+        return out
+    return val
+
+
+def _rewrite_jsonl_session_id(src: Path, dst: Path, old_sid: str, new_sid: str) -> None:
+    """Copy a Claude transcript `.jsonl` to `dst`, rewriting `sessionId` and
+    companion directory path references from `old_sid` to `new_sid`."""
+    lines_out: list[str] = []
+    with src.open("r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except ValueError:
+                lines_out.append(stripped)
+                continue
+            if isinstance(obj, dict):
+                obj = _rewrite_value_session_id(obj, old_sid, new_sid)
+                lines_out.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+            else:
+                lines_out.append(stripped)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            if lines_out:
+                out.write("\n".join(lines_out) + "\n")
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, dst)
+
+
+def clone_claude_session_with_new_id(
+    *roots: Path,
+    old_session_id: str,
+    new_session_id: str | None = None,
+) -> str | None:
+    """Clone Claude's `<old_session_id>.jsonl` (and companion `tool-results/`,
+    `subagents/`, and `todos/`) under a brand-new UUID `new_session_id` with
+    every internal `sessionId` rewritten.
+
+    Resuming `--resume <new_session_id>` on the replacement account avoids
+    relying on `--fork-session` AND ensures the new account never sends the old
+    account's `session_<id>` in upstream `metadata.user_id`. Returns
+    `new_session_id` if the transcript was found and cloned, else `None`."""
+    if not old_session_id or not _SESSION_ID_RE.match(old_session_id):
+        return None
+    new_sid = new_session_id or str(uuid.uuid4())
+    if new_sid == old_session_id:
+        new_sid = str(uuid.uuid4())
+
+    found_jsonl: Path | None = None
+    found_root: Path | None = None
+    seen: set[Path] = set()
+    for root in roots:
+        if root is None:
+            continue
+        proj_dir = root / "projects"
+        try:
+            resolved_proj = proj_dir.resolve()
+        except OSError:
+            continue
+        if resolved_proj in seen or not resolved_proj.is_dir():
+            continue
+        seen.add(resolved_proj)
+        try:
+            subdirs = list(resolved_proj.iterdir())
+        except OSError:
+            continue
+        for sub in subdirs:
+            cand = sub / f"{old_session_id}.jsonl"
+            if cand.is_file():
+                found_jsonl = cand
+                found_root = root
+                break
+        if found_jsonl is not None:
+            break
+
+    if found_jsonl is None or found_root is None:
+        return None
+
+    proj_sub = found_jsonl.parent
+    dst_jsonl = proj_sub / f"{new_sid}.jsonl"
+    _rewrite_jsonl_session_id(found_jsonl, dst_jsonl, old_session_id, new_sid)
+
+    # Clone companion `<old_session_id>/` directory (`tool-results/`, `subagents/`).
+    src_comp = proj_sub / old_session_id
+    if src_comp.is_dir():
+        dst_comp = proj_sub / new_sid
+        shutil.copytree(src_comp, dst_comp, dirs_exist_ok=True)
+        subagents_dir = dst_comp / "subagents"
+        if subagents_dir.is_dir():
+            for sa in subagents_dir.glob("*.jsonl"):
+                try:
+                    _rewrite_jsonl_session_id(sa, sa, old_session_id, new_sid)
+                except OSError:
+                    pass
+
+    # Clone companion `todos/<old_session_id>*.json` files if present, replacing
+    # all occurrences of `old_session_id` (e.g. `<sid>-agent-<sid>.json`).
+    todos_dir = found_root / "todos"
+    if todos_dir.is_dir():
+        try:
+            for todo in todos_dir.iterdir():
+                if todo.is_file() and old_session_id in todo.name:
+                    dst_todo = todos_dir / todo.name.replace(old_session_id, new_sid)
+                    shutil.copy2(todo, dst_todo)
+        except OSError:
+            pass
+
+    return new_sid
+
+
+# Claude CLI flags known to take a following value token (so we don't mistake
+# a flag's value for a positional prompt when building cold-resume args).
+_CLAUDE_VALUE_FLAGS = frozenset({
+    "--model", "--fallback-model", "--output-format", "--input-format",
+    "--permission-mode", "--max-turns", "--max-budget-usd",
+    "--system-prompt", "--append-system-prompt", "--mcp-config",
+    "--settings", "--setting-sources", "--add-dir", "--allowedTools",
+    "--allowed-tools", "--disallowedTools", "--disallowed-tools",
+    "--tools", "--agents", "--agent", "--betas", "--effort",
+    "--json-schema", "--permission-prompt-tool", "--plugin-dir",
+    "--debug-file", "--file", "--max-thinking-tokens",
+})
+_CLAUDE_BOOL_FLAGS = frozenset({
+    "--verbose", "--debug", "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions", "--include-partial-messages",
+    "--replay-user-messages", "--no-session-persistence",
+    "--chrome", "--no-chrome", "--ide", "--strict-mcp-config",
+})
+
+
+def build_claude_cold_resume_args(
+    orig_args: tuple[str, ...],
+    new_session_id: str | None,
+    *,
+    scripted: bool,
+    continue_prompt: str = DEFAULT_COLD_CONTINUE_PROMPT,
+) -> tuple[str, ...]:
+    """Build CLI args for restarting `claude` on a replacement account.
+
+    - If `new_session_id` is None (no transcript was recorded yet), returns
+      `orig_args` unchanged so the fresh account runs cleanly from the start.
+    - Otherwise strips prior `--resume`/`-r`/`--continue`/`-c`/`--fork-session`/
+      `--session-id` flags, appends `--resume <new_session_id>` (with the
+      cloned transcript's fresh UUID — no `--fork-session` required), preserves
+      all other options, and for scripted `-p` runs substitutes the prompt with
+      `continue_prompt` so execution continues seamlessly from where it stopped."""
+    if not new_session_id:
+        return tuple(orig_args)
+
+    kept: list[str] = []
+    has_print_flag = False
+    after_ddash = False
+    i = 0
+    while i < len(orig_args):
+        tok = orig_args[i]
+        if after_ddash:
+            # Everything after `--` was a positional prompt; replaced below.
+            i += 1
+            continue
+        if tok == "--":
+            after_ddash = True
+            i += 1
+            continue
+        # Drop prior resume/session flags.
+        if tok in ("--resume", "-r", "--session-id"):
+            i += 2 if (i + 1 < len(orig_args) and not orig_args[i + 1].startswith("-")) else 1
+            continue
+        if tok.startswith(("--resume=", "-r=", "--session-id=")):
+            i += 1
+            continue
+        if tok in ("--continue", "-c", "--fork-session"):
+            i += 1
+            continue
+        # Preserve `-p` / `--print`, dropping its inline prompt value (replaced below).
+        if tok in ("-p", "--print"):
+            has_print_flag = True
+            kept.append(tok)
+            if i + 1 < len(orig_args) and not orig_args[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        # Preserve known value-taking flags together with their argument.
+        if tok in _CLAUDE_VALUE_FLAGS:
+            kept.append(tok)
+            if i + 1 < len(orig_args):
+                kept.append(orig_args[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        # Preserve unknown `--flag val` pairs when `val` isn't a trailing prompt
+        # (i.e. more flags follow it), so future CLI flags don't lose their value.
+        if (
+            tok.startswith("--")
+            and "=" not in tok
+            and tok not in _CLAUDE_BOOL_FLAGS
+            and i + 2 < len(orig_args)
+            and not orig_args[i + 1].startswith("-")
+            and orig_args[i + 2].startswith("-")
+        ):
+            kept.append(tok)
+            kept.append(orig_args[i + 1])
+            i += 2
+            continue
+        # Any other flag (`--flag` or `--flag=val`) is preserved.
+        if tok.startswith("-"):
+            kept.append(tok)
+            i += 1
+            continue
+        # Bare positional prompt token: omitted because the original prompt is
+        # already in the resumed transcript (scripted mode appends continue_prompt).
+        i += 1
+
+    kept.extend(["--resume", new_session_id])
+    if scripted or has_print_flag:
+        if not has_print_flag:
+            kept.append("-p")
+        kept.append(continue_prompt)
+    return tuple(kept)
 
 
 # The DEFAULT_ROOT constant pulls from $SUB_POOL_CLIENT_DIR at import

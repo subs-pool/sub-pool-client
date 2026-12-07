@@ -58,8 +58,9 @@ from claude_agent_sdk import (  # type: ignore
 
 from sub_pool_client._client_id import client_headers
 from sub_pool_client import _usage
-from sub_pool_client._health_watcher import HealthWatcher
+from sub_pool_client._health_watcher import HealthWatcher, STOP_WATCHING
 from sub_pool_client._shared import (
+    DEFAULT_COLD_CONTINUE_PROMPT,
     shielded_cleanup,
     error_fields,
     NO_SWAP_ENV_VAR,
@@ -67,6 +68,10 @@ from sub_pool_client._shared import (
     env_flag,
     CLAUDE_BYPASS_ENV_VARS,
     check_claude_settings_conflicts,
+    clone_claude_session_with_new_id,
+    find_latest_claude_session_id,
+    looks_like_rate_limit_or_auth_error,
+    resolve_swap_mode,
     LeaseRequestId,
     check_pool_url,
     cleanup_dir,
@@ -117,6 +122,9 @@ class PooledClient(ClaudeSDKClient):
         http_client: httpx.AsyncClient | None = None,
         health_interval_s: float = 30.0,
         allow_account_swap: bool | None = None,
+        swap_mode: str | None = None,
+        max_cold_swaps: int = 5,
+        cold_swap_continue_prompt: str = DEFAULT_COLD_CONTINUE_PROMPT,
     ):
         self._pool_url = (pool_url or os.environ.get("SUB_POOL_URL", "")).rstrip("/")
         self._api_key = api_key or os.environ.get("SUB_POOL_KEY", "")
@@ -134,14 +142,20 @@ class PooledClient(ClaudeSDKClient):
         self._required_model = required_model
         self._required_features = list(required_features or [])
         self._health_interval_s = health_interval_s
-        # Mid-session cross-account swap toggle (t2-4). When False, same-account
-        # token refresh (_poll_loop / _on_healthy) stays active, while
-        # _on_unhealthy refuses to swap onto a different account mid-session.
-        self._allow_account_swap = (
-            (not env_flag(NO_SWAP_ENV_VAR, default=False))
-            if allow_account_swap is None
-            else bool(allow_account_swap)
+        # Account swap policy:
+        #   - "cold" (default): cleanly restart the Claude subprocess on a
+        #     replacement account, cloning the transcript under a fresh UUID
+        #     sessionId and resuming via `resume=<new_uuid>` (no --fork-session).
+        #   - "hot": legacy in-process .credentials.json overwrite.
+        #   - "off" (allow_account_swap=False / SUB_POOL_NO_SWAP=1): never swap.
+        self._swap_mode = resolve_swap_mode(
+            swap_mode=swap_mode,
+            allow_swap=allow_account_swap,
+            default_mode="cold",
         )
+        self._allow_account_swap = self._swap_mode != "off"
+        self._max_cold_swaps = max(0, int(max_cold_swaps))
+        self._cold_swap_continue_prompt = cold_swap_continue_prompt or DEFAULT_COLD_CONTINUE_PROMPT
         self._swap_disabled_logged_lease: str | None = None
 
         # Caller-supplied options are never mutated; we copy to attach env.
@@ -178,6 +192,16 @@ class PooledClient(ClaudeSDKClient):
         self._key_rejected = False
         self._lease_ended_error: PoolLeaseEndedError | None = None
         self._lease_ended_event = asyncio.Event()
+        self._swap_lock = asyncio.Lock()
+        self._in_receive = False
+        self._awaiting_response = False
+        self._last_session_id: str | None = getattr(self._base_options, "resume", None)
+        self._pending_cold_swap_reason: str | None = None
+        self._pending_cold_swap_lease_gone = False
+        self._pending_cold_restart = False
+        self._cold_swap_trigger = asyncio.Event()
+        self._cold_swaps_done = 0
+        self._carried_usage: dict | None = None
         # Set by a health swap to interrupt the poll loop's (possibly
         # multi-hour) sleep so it reschedules against the NEW account's token
         # expiry — otherwise a swap to a shorter-lived token could expire
@@ -188,6 +212,14 @@ class PooledClient(ClaudeSDKClient):
     async def __aenter__(self) -> "PooledClient":
         self._lease_ended_error = None
         self._lease_ended_event.clear()
+        self._awaiting_response = False
+        self._pending_cold_swap_reason = None
+        self._pending_cold_swap_lease_gone = False
+        self._pending_cold_restart = False
+        self._cold_swap_trigger.clear()
+        self._cold_swaps_done = 0
+        self._carried_usage = None
+        self._last_session_id = getattr(self._base_options, "resume", None)
         key = dir_key(
             pool_url=self._pool_url,
             api_key=self._api_key,
@@ -196,6 +228,7 @@ class PooledClient(ClaudeSDKClient):
             required_model=self._required_model,
             required_features=self._required_features,
             allow_account_swap=self._allow_account_swap,
+            swap_mode=self._swap_mode,
         )
         await sweep_stale_dirs_once()
         self._dir = shared_dir(key)
@@ -286,33 +319,78 @@ class PooledClient(ClaudeSDKClient):
         if self._lease_ended_error is not None:
             raise self._lease_ended_error
 
+    def _note_message_session_id(self, message: Any) -> None:
+        sid = getattr(message, "session_id", None)
+        if not sid:
+            data = getattr(message, "data", None)
+            if isinstance(data, dict):
+                sid = data.get("session_id") or data.get("sessionId")
+        if isinstance(sid, str) and sid.strip():
+            self._last_session_id = sid.strip()
+
+    async def _flush_pending_cold_swap(self) -> None:
+        """Apply any deferred cold-swap or non-leader cold restart before a new query."""
+        if self._swap_mode != "cold":
+            return
+        if self._pending_cold_swap_reason is not None:
+            reason = self._pending_cold_swap_reason
+            lease_gone = self._pending_cold_swap_lease_gone
+            self._pending_cold_swap_reason = None
+            self._pending_cold_swap_lease_gone = False
+            self._cold_swap_trigger.clear()
+            await self._cold_swap_account(reason=reason, lease_gone=lease_gone)
+        elif self._pending_cold_restart:
+            self._pending_cold_restart = False
+            async with self._swap_lock:
+                if self._sdk_inited:
+                    await self._restart_sdk_client()
+
     async def query(self, *args: Any, **kwargs: Any) -> Any:
         self._raise_if_lease_ended()
-        return await ClaudeSDKClient.query(self, *args, **kwargs)
+        await self._flush_pending_cold_swap()
+        self._raise_if_lease_ended()
+        self._awaiting_response = True
+        try:
+            return await ClaudeSDKClient.query(self, *args, **kwargs)
+        except BaseException:
+            self._awaiting_response = False
+            raise
 
     async def receive_messages(self) -> AsyncIterator[Any]:
         """`ClaudeSDKClient.receive_messages`, noting each ResultMessage's
         usage on the way past (`receive_response` reads through here too).
         Only what the caller consumes is seen: a result nobody reads isn't
-        counted. In fixed-account mode (`allow_account_swap=False`), aborts
-        with `PoolLeaseEndedError` as soon as the pool ends the lease."""
+        counted.
+
+        - In `swap_mode="off"`, aborts immediately with `PoolLeaseEndedError`
+          when the pool ends the lease.
+        - In `swap_mode="cold"` (default), transparently restarts on a fresh
+          account with a rewritten UUID `sessionId` transcript when a lease
+          ends mid-stream or a turn terminates with an upstream rate-limit/auth
+          error, then continues seamlessly."""
         self._raise_if_lease_ended()
         ait = ClaudeSDKClient.receive_messages(self).__aiter__()
         try:
             while True:
                 self._raise_if_lease_ended()
+                self._in_receive = True
                 next_task = asyncio.create_task(ait.__anext__())
                 ended_task = asyncio.create_task(self._lease_ended_event.wait())
+                wait_tasks: tuple[asyncio.Task[Any], ...] = (next_task, ended_task)
+                swap_task: asyncio.Task[Any] | None = None
+                if self._swap_mode == "cold":
+                    swap_task = asyncio.create_task(self._cold_swap_trigger.wait())
+                    wait_tasks = (next_task, ended_task, swap_task)
                 try:
                     done, pending = await asyncio.wait(
-                        (next_task, ended_task),
+                        wait_tasks,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 except BaseException:
-                    for t in (next_task, ended_task):
+                    for t in wait_tasks:
                         t.cancel()
                     with contextlib.suppress(BaseException):
-                        await asyncio.gather(next_task, ended_task, return_exceptions=True)
+                        await asyncio.gather(*wait_tasks, return_exceptions=True)
                     raise
                 for t in pending:
                     t.cancel()
@@ -323,10 +401,29 @@ class PooledClient(ClaudeSDKClient):
                         with contextlib.suppress(BaseException):
                             next_task.exception()
                     raise self._lease_ended_error
+                if swap_task is not None and swap_task in done and next_task not in done:
+                    # Urgent cold swap (e.g. 410 lease_gone) woke us mid-stream.
+                    reason = self._pending_cold_swap_reason or "lease gone"
+                    lease_gone = self._pending_cold_swap_lease_gone
+                    self._pending_cold_swap_reason = None
+                    self._pending_cold_swap_lease_gone = False
+                    self._cold_swap_trigger.clear()
+                    swapped = await self._cold_swap_account(reason=reason, lease_gone=lease_gone)
+                    if swapped:
+                        aclose = getattr(ait, "aclose", None)
+                        if aclose is not None:
+                            with contextlib.suppress(Exception):
+                                await aclose()
+                        await ClaudeSDKClient.query(self, self._cold_swap_continue_prompt)
+                        self._awaiting_response = True
+                        ait = ClaudeSDKClient.receive_messages(self).__aiter__()
+                    continue
                 try:
                     message = next_task.result()
                 except StopAsyncIteration:
+                    self._awaiting_response = False
                     break
+                self._note_message_session_id(message)
                 try:
                     if isinstance(message, ResultMessage):
                         self._usage.observe_message(message)
@@ -334,8 +431,41 @@ class PooledClient(ClaudeSDKClient):
                         self._usage.reset()
                 except Exception as e:  # noqa: BLE001
                     log.debug("usage: message not counted (%s)", e)
+
+                # Cold-swap automatic recovery when an upstream rate-limit/auth
+                # error aborts a long-running turn mid-task.
+                if (
+                    self._swap_mode == "cold"
+                    and isinstance(message, ResultMessage)
+                    and getattr(message, "is_error", False)
+                    and self._cold_swaps_done < self._max_cold_swaps
+                    and looks_like_rate_limit_or_auth_error(getattr(message, "result", None))
+                ):
+                    err_text = str(getattr(message, "result", "") or "")[:500]
+                    code = "401" if ("401" in err_text or "auth" in err_text.lower()) else "RateLimit"
+                    with contextlib.suppress(Exception):
+                        await self.report_error(code, err_text)
+                    swapped = await self._cold_swap_account(reason=err_text or code, lease_gone=False)
+                    if swapped:
+                        aclose = getattr(ait, "aclose", None)
+                        if aclose is not None:
+                            with contextlib.suppress(Exception):
+                                await aclose()
+                        await ClaudeSDKClient.query(self, self._cold_swap_continue_prompt)
+                        self._awaiting_response = True
+                        ait = ClaudeSDKClient.receive_messages(self).__aiter__()
+                        continue
+                if isinstance(message, ResultMessage):
+                    self._awaiting_response = False
+                # Clear `_in_receive` across `yield` so callers like
+                # `receive_response()` that return early on `ResultMessage`
+                # (leaving this generator suspended until GC) don't block
+                # subsequent health swaps.
+                self._in_receive = False
                 yield message
         finally:
+            self._in_receive = False
+            self._awaiting_response = False
             aclose = getattr(ait, "aclose", None)
             if aclose is not None:
                 with contextlib.suppress(Exception):
@@ -345,12 +475,14 @@ class PooledClient(ClaudeSDKClient):
         """This holder's usage, handed over once: re-entering the client
         starts a fresh SDK session, which must not report this one again."""
         tracker = self._usage
+        carried = self._carried_usage
+        self._carried_usage = None
         self._usage = _usage.ClaudeResults(resumed=self._resumed)
         try:
-            return tracker.total()
+            return _usage.merge(carried, tracker.total())
         except Exception as e:  # noqa: BLE001
             log.debug("usage: tally failed (%s)", e)
-            return None
+            return carried
 
     # ============================================================ lease state
     async def _join_or_acquire_lease(self) -> None:
@@ -502,6 +634,8 @@ class PooledClient(ClaudeSDKClient):
                     # past our cache). Guard on non-None so we never clobber a
                     # live cache with a torn/empty meta.
                     if meta.lease_id is not None:
+                        if self._swap_mode == "cold" and self._lease_id and meta.lease_id != self._lease_id:
+                            self._pending_cold_restart = True
                         self._lease_id = meta.lease_id
                         self._lease_account = meta.account
                         self._lease_account_id = meta.account_id
@@ -510,6 +644,11 @@ class PooledClient(ClaudeSDKClient):
                     if meta.poll_leader is None and my_pid in (meta.holders or []):
                         meta.poll_leader = my_pid
                         promoted = True
+                if self._pending_cold_restart and not self._in_receive and not self._awaiting_response:
+                    self._pending_cold_restart = False
+                    async with self._swap_lock:
+                        if self._sdk_inited:
+                            await self._restart_sdk_client()
                 if promoted:
                     self._is_poll_leader = True
                     self._start_leader_tasks()
@@ -742,7 +881,7 @@ class PooledClient(ClaudeSDKClient):
         if not self._allow_account_swap:
             if health.get("lease_gone"):
                 await self._on_lease_gone(health)
-                return HealthWatcher.STOP
+                return STOP_WATCHING
             reason = str(health.get("reason") or "unhealthy")
             if self._swap_disabled_logged_lease != self._lease_id:
                 self._swap_disabled_logged_lease = self._lease_id
@@ -753,11 +892,79 @@ class PooledClient(ClaudeSDKClient):
                     self._lease_account, reason, NO_SWAP_ENV_VAR,
                 )
             return None
-        await self._swap_account(
-            reason=str(health.get("reason") or "unhealthy"),
-            lease_gone=bool(health.get("lease_gone")),
-        )
+        reason = str(health.get("reason") or "unhealthy")
+        lease_gone = bool(health.get("lease_gone"))
+        if self._swap_mode == "cold":
+            if self._in_receive or self._awaiting_response:
+                # Avoid killing the subprocess mid-query/mid-sentence on
+                # proactive cooling; apply the clean cold-restart at the turn
+                # boundary (or wake immediately if the lease is already gone).
+                self._pending_cold_swap_reason = reason
+                self._pending_cold_swap_lease_gone = (
+                    self._pending_cold_swap_lease_gone or lease_gone
+                )
+                if lease_gone:
+                    self._cold_swap_trigger.set()
+                return None
+            await self._cold_swap_account(reason=reason, lease_gone=lease_gone)
+            return None
+        await self._swap_account(reason=reason, lease_gone=lease_gone)
         return None
+
+    async def _restart_sdk_client(self, *, resume_session_id: str | None = None) -> None:
+        """Close the current Claude subprocess (if running), clone its
+        transcript under a fresh UUID `sessionId`, and start a clean subprocess
+        resuming that new UUID (without `--fork-session`)."""
+        if self._sdk_inited:
+            with contextlib.suppress(Exception):
+                await ClaudeSDKClient.__aexit__(self, None, None, None)
+            self._sdk_inited = False
+        # Preserve usage accumulated on the previous subprocess before resetting.
+        with contextlib.suppress(Exception):
+            self._carried_usage = _usage.merge(self._carried_usage, self._usage.total())
+
+        sid = resume_session_id or self._last_session_id
+        if not sid and self._dir is not None:
+            opt_cwd = getattr(self._base_options, "cwd", None)
+            sid = find_latest_claude_session_id(
+                self._dir, cwd=(str(opt_cwd) if opt_cwd else None),
+            )
+        new_sid = (
+            clone_claude_session_with_new_id(self._dir, old_session_id=sid)
+            if (sid and self._dir is not None) else None
+        )
+
+        opts = copy.copy(self._base_options)
+        opts.env = dict(self._base_options.env or {})
+        if new_sid is not None:
+            opts.resume = new_sid
+            if hasattr(opts, "fork_session"):
+                opts.fork_session = False
+            if hasattr(opts, "continue_conversation"):
+                opts.continue_conversation = False
+            self._last_session_id = new_sid
+            self._resumed = True
+        self._usage = _usage.ClaudeResults(resumed=self._resumed)
+        ClaudeSDKClient.__init__(self, options=opts)
+        self._sdk_inited = True
+        await ClaudeSDKClient.__aenter__(self)
+
+    async def _cold_swap_account(self, *, reason: str, lease_gone: bool = False) -> bool:
+        """Swap onto a replacement account by cleanly restarting the Claude
+        subprocess BEFORE exposing the new account's credentials and identity."""
+        async with self._swap_lock:
+            if self._cold_swaps_done >= self._max_cold_swaps:
+                log.warning(
+                    "cold swap cap (%d) reached; staying on %s",
+                    self._max_cold_swaps, self._lease_account,
+                )
+                return False
+            swapped = await self._swap_account(
+                reason=reason, lease_gone=lease_gone, cold_restart=True,
+            )
+            if swapped:
+                self._cold_swaps_done += 1
+            return swapped
 
     def _write_lease_files(
         self, lease: dict, bundle: dict, *, account_changed: bool,
@@ -776,30 +983,23 @@ class PooledClient(ClaudeSDKClient):
                 restore_claude_config(self._dir, claude_snap)
             raise
 
-    async def _swap_account(self, *, reason: str, lease_gone: bool = False) -> None:
-        """Lease a replacement account and rewrite the shared credential in
-        place so the running CLI picks it up on its next request. Only the poll
-        leader runs this. Best-effort: if the pool has no other healthy account
-        (503) we keep the current lease and let the next health tick retry.
-        """
+    async def _swap_account(
+        self, *, reason: str, lease_gone: bool = False, cold_restart: bool = False,
+    ) -> bool:
+        """Lease a replacement account and update credentials (either cleanly
+        restarting the Claude subprocess when `cold_restart=True`, or rotating
+        in place for legacy `swap_mode="hot"`). Only the poll leader runs this.
+        Returns True iff a swap actually took place."""
         if self._dir is None or self._lease_id is None:
-            return
+            return False
         old_lease_id = self._lease_id
         old_account = self._lease_account
         old_account_id = self._lease_account_id
         try:
-            # Our own request_id, never the caller's: the pool dedupes leases by
-            # request_id and would idempotently hand back the CURRENT
-            # (still-active, unhealthy) lease instead of a fresh account — the
-            # swap would silently no-op forever ("no other account" every tick).
-            # It survives a failed attempt, so a POST that timed out after the
-            # pool committed it is handed back next tick instead of orphaned.
             lease = await self._post_lease(self._lease_rid.value)
         except PoolError as e:
-            # 503 (all other accounts cooling/invalid) or a transient pool
-            # blip — don't tear down a working lease over it; retry next tick.
             log.info("health swap deferred: new lease failed: %s", e)
-            return
+            return False
 
         bundle = lease.get("credentials") or {}
         new_lease_id = lease.get("lease_id")
@@ -808,15 +1008,7 @@ class PooledClient(ClaudeSDKClient):
         if not bundle.get("access_token") or not new_lease_id:
             log.warning("health swap: lease response missing bundle; keeping current")
             await self._release_swap_dup(new_lease_id, old_lease_id)
-            return
-        # Same-account guard keys on the immutable server account_id, NOT the
-        # name: a delete+recreate of the same name is a DIFFERENT account and
-        # must be allowed to swap in. For a cooled/unhealthy swap, the same
-        # account means "nothing to swap to" — keep the current, still-usable
-        # lease. But when the current lease is GONE (lease_gone, 410/404), the
-        # same account on a NEW lease_id IS the recovery: keeping the dead lease
-        # would strand the session 401ing. So only a byte-identical lease_id is
-        # truly nothing gained once the lease is gone.
+            return False
         same_lease = new_lease_id == old_lease_id
         same_account = (
             same_lease
@@ -827,58 +1019,74 @@ class PooledClient(ClaudeSDKClient):
             await self._release_swap_dup(new_lease_id, old_lease_id)
             log.info("health swap: nothing to swap to (still on %s)",
                      old_account)
-            return
+            return False
+
+        # In cold-restart mode, shut down the old Claude subprocess BEFORE
+        # writing the replacement account's credentials/identity to disk so the
+        # old process can never read or send the new account's token.
+        was_sdk_inited = self._sdk_inited
+        if cold_restart and was_sdk_inited:
+            with contextlib.suppress(Exception):
+                await ClaudeSDKClient.__aexit__(self, None, None, None)
+            self._sdk_inited = False
 
         new_exp = float(
             bundle.get("expires_at") or lease.get("token_expires_at") or 0.0
         )
-        # Commit under the meta lock so the poll loop's post-await lease_id
-        # re-check sees the rotation and drops any stale token patch. No await
-        # between the disk write and the meta / self advance.
-        #
-        # `committed` marks the point where the NEW lease becomes ours: the
-        # instant on-disk creds AND in-memory state point at it — set BEFORE the
-        # `async with` exit persists meta.json. If that persist fails (ENOSPC),
-        # committed is already True so the finally does NOT delete the new lease:
-        # self._lease_id / .credentials.json already use it, and deleting it
-        # would strand us on a dead lease (health 410 → no self-heal — the exact
-        # state this feature removes). meta.json just stays stale (old id) and
-        # self-corrects on the next locked_meta write; the now-unreferenced OLD
-        # lease is reaped by TTL.
         committed = False
+        adopted_sibling = False
         try:
             async with locked_meta(self._dir) as meta:
-                changed_account = (old_account_id != new_account_id
-                                   if old_account_id is not None and new_account_id is not None
-                                   else old_account != new_account)
-                self._write_lease_files(lease, bundle, account_changed=changed_account)
-                meta.lease_id = new_lease_id
-                meta.account = new_account
-                meta.account_id = new_account_id
-                meta.token_expires_at = new_exp
-                self._lease_id = new_lease_id
-                self._lease_account = new_account
-                self._lease_account_id = new_account_id
-                self._lease_request_id = lease.get("request_id")
-                self._token_expires_at = new_exp
-                # Wake the poll loop to reschedule against the new expiry, and
-                # take ownership — both inside the lock so a failed meta persist
-                # still leaves us pointing at a live lease.
-                self._poll_wake.set()
-                committed = True
+                if meta.lease_id and meta.lease_id != old_lease_id:
+                    # Another holder sharing this directory already swapped the
+                    # lease while we were leasing a replacement. Adopt the
+                    # shared lease instead of overwriting it, and release our
+                    # duplicate in `finally`.
+                    self._lease_id = meta.lease_id
+                    self._lease_account = meta.account
+                    self._lease_account_id = meta.account_id
+                    self._token_expires_at = meta.token_expires_at
+                    self._poll_wake.set()
+                    adopted_sibling = True
+                else:
+                    changed_account = (old_account_id != new_account_id
+                                       if old_account_id is not None and new_account_id is not None
+                                       else old_account != new_account)
+                    self._write_lease_files(lease, bundle, account_changed=changed_account)
+                    meta.lease_id = new_lease_id
+                    meta.account = new_account
+                    meta.account_id = new_account_id
+                    meta.token_expires_at = new_exp
+                    self._lease_id = new_lease_id
+                    self._lease_account = new_account
+                    self._lease_account_id = new_account_id
+                    self._lease_request_id = lease.get("request_id")
+                    self._token_expires_at = new_exp
+                    self._poll_wake.set()
+                    committed = True
         finally:
             if not committed:
-                # Never took ownership → release the orphaned new lease so it
-                # isn't leaked to the reaper. Shield so an in-flight cancel
-                # can't skip the cleanup.
                 await asyncio.shield(self._delete_lease(new_lease_id, None))
+                if not adopted_sibling and cold_restart and was_sdk_inited and not self._sdk_inited:
+                    # We shut down the old subprocess before the failed write;
+                    # schedule a clean restart before the next query so the
+                    # client isn't left uninitialized.
+                    self._pending_cold_restart = True
 
-        # Release the cooled / dead lease. Shielded so a concurrent __aexit__
-        # cancel can't leak it. (Skipped if the meta persist above threw — the
-        # old lease then falls to the reaper.)
+        if adopted_sibling:
+            if cold_restart and was_sdk_inited:
+                await self._restart_sdk_client()
+            log.info("adopted sibling holder swap %s → %s (lease %s → %s)",
+                     old_account, self._lease_account, old_lease_id, self._lease_id)
+            return True
+
         await asyncio.shield(self._delete_lease(old_lease_id, None))
-        log.info("health-swapped account %s → %s (lease %s → %s; reason: %s)",
+        if cold_restart and was_sdk_inited:
+            await self._restart_sdk_client()
+        log.info("%s account %s → %s (lease %s → %s; reason: %s)",
+                 "cold-swapped" if cold_restart else "health-swapped",
                  old_account, new_account, old_lease_id, new_lease_id, reason[:80])
+        return True
 
     async def _release_swap_dup(self, new_lease_id, old_lease_id) -> None:
         """Release a just-acquired lease we decided not to keep (missing bundle
@@ -1017,6 +1225,14 @@ class PooledClient(ClaudeSDKClient):
     @property
     def lease_ended_error(self) -> PoolLeaseEndedError | None:
         return self._lease_ended_error
+
+    @property
+    def swap_mode(self) -> str:
+        return self._swap_mode
+
+    @property
+    def session_id(self) -> str | None:
+        return self._last_session_id
 
 
 def _patch_access_token(dir_: Path, new_access: str, new_expires_s: float) -> None:

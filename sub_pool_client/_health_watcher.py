@@ -25,13 +25,16 @@ from sub_pool_client._shared import jittered
 log = logging.getLogger(__name__)
 
 
+# Sentinel returned by `on_unhealthy` to stop watching immediately (e.g.
+# fixed-account / --no-swap mode on 410, or cold-swap restarting the child).
+STOP_WATCHING = object()
+
+
 class HealthWatcher:
     # Consecutive re-lease attempts for a gone lease before giving up; the
     # tick interval doubles after each one that didn't bring the lease back.
     MAX_REACQUIRE_ATTEMPTS = 5
-    # Sentinel returned by `on_unhealthy` to stop watching immediately (e.g.
-    # fixed-account / --no-swap mode when the server ends the lease with 410).
-    STOP = object()
+    STOP = STOP_WATCHING
 
     def __init__(
         self,

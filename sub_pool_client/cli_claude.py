@@ -172,6 +172,13 @@ def _doctor(*, network: bool = False) -> None:
               help="Disable (or re-enable) mid-session cross-account swaps; "
                    "same-account token refresh stays active. Also SUB_POOL_NO_SWAP=1 "
                    "or [claude] no_swap = true in cli.toml.")
+@click.option("--swap-mode", "swap_mode",
+              type=click.Choice(["cold", "hot", "off"], case_sensitive=False),
+              default=None,
+              help="Account swap strategy: 'cold' (default — cleanly restart claude on a "
+                   "replacement account with rewritten sessionId transcript handoff), "
+                   "'hot' (legacy in-process credential swap), or 'off' (same as --no-swap). "
+                   "Also SUB_POOL_SWAP_MODE or [claude] swap_mode in cli.toml.")
 @click.option("--account", default=None,
               help="Bind to a specific account, skipping round-robin order. "
                    "Subject to the api key's strategy eligibility.")
@@ -179,7 +186,7 @@ def _doctor(*, network: bool = False) -> None:
               help="Override path to `claude` binary.")
 @click.option("--verbose", is_flag=True,
               help="Print swap / refresh events to stderr.")
-def main(claude_args, setup, status, doctor, key_name, whoami, capacity, add_key, allow_degraded, no_swap, account, claude_bin, verbose) -> None:
+def main(claude_args, setup, status, doctor, key_name, whoami, capacity, add_key, allow_degraded, no_swap, swap_mode, account, claude_bin, verbose) -> None:
     if doctor:
         _doctor(network="--network" in claude_args)
         return
@@ -197,6 +204,7 @@ def main(claude_args, setup, status, doctor, key_name, whoami, capacity, add_key
         CLAUDE, claude_args, account, claude_bin, verbose, key_name,
         allow_degraded=allow_degraded,
         allow_swap=(None if no_swap is None else not no_swap),
+        swap_mode=swap_mode,
     ))
     sys.exit(code)
 

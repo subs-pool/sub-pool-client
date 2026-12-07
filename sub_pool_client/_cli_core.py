@@ -31,10 +31,17 @@ from sub_pool_client import (
 )
 from sub_pool_client._client_id import client_version
 from sub_pool_client._cli_provider import ACCOUNT_VERIFICATION_CODE, CliProvider, is_interactive
-from sub_pool_client._health_watcher import HealthWatcher
+from sub_pool_client._health_watcher import HealthWatcher, STOP_WATCHING
 from sub_pool_client._shared import (
     NO_SWAP_ENV_VAR,
     POOL_ENV_VARS,
+    VALID_SWAP_MODES,
+    build_claude_cold_resume_args,
+    clone_claude_session_with_new_id,
+    extract_cli_resume_session_id,
+    extract_session_id_from_line,
+    find_latest_claude_session_id,
+    resolve_swap_mode,
     without_pool_env,
     LeaseRequestId,
     check_pool_url,
@@ -132,6 +139,13 @@ class Config:
             return raw
         return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
+    def swap_mode_for(self, provider: CliProvider) -> str | None:
+        raw = self._per_provider.get(provider.name, {}).get("swap_mode")
+        if raw is None:
+            return None
+        val = str(raw).strip().lower()
+        return val if val in VALID_SWAP_MODES else None
+
     def merged_provider_section(
         self, provider: CliProvider, *, bin_override: str | None = None,
         account_override: str | None = None,
@@ -224,6 +238,10 @@ class Config:
             if section.get("no_swap") is not None:
                 ns = str(section["no_swap"]).strip().lower() in ("1", "true", "yes", "on")
                 body += f"no_swap = {'true' if ns else 'false'}\n"
+            if section.get("swap_mode") is not None:
+                sm = str(section["swap_mode"]).strip().lower()
+                if sm in VALID_SWAP_MODES:
+                    body += f"swap_mode = {_toml_str(sm)}\n"
         # Create at 0o600 atomically — never a readable window for the
         # api_key — and fchmod after for the existing-file case.
         fd = os.open(str(CONFIG_PATH),
@@ -906,6 +924,51 @@ def _real_model(value: str | None) -> str | None:
     return None if base in _CLAUDE_MODEL_ALIASES else v
 
 
+async def _acquire_cold_replacement(
+    pool: PoolHTTP,
+    old_lease: dict,
+    provider: CliProvider,
+    *,
+    account: str | None,
+    required_model: str | None,
+    lease_gone: bool = False,
+) -> dict | None:
+    """Lease a replacement account for a clean cold-restart swap.
+
+    Returns the new lease dict when a usable replacement was acquired, or None
+    when the pool has no candidate (503 / transient error / same account while
+    the current lease is still alive), releasing any duplicate lease so nothing
+    leaks."""
+    old_lease_id = old_lease.get("lease_id")
+    old_acct_id = old_lease.get("pool_account_id")
+    try:
+        new_lease = await pool.lease(
+            provider, account=account, required_model=required_model,
+        )
+    except httpx.HTTPStatusError as e:
+        log.info("cold swap deferred: pool returned %s: %s",
+                 e.response.status_code, e.response.text[:120])
+        return None
+    except httpx.HTTPError as e:
+        log.info("cold swap deferred: pool unreachable: %s", e)
+        return None
+
+    new_lease_id = new_lease.get("lease_id")
+    new_acct_id = new_lease.get("pool_account_id")
+    same_lease = bool(new_lease_id and new_lease_id == old_lease_id)
+    same_account = (
+        same_lease
+        or (old_acct_id is not None and new_acct_id is not None and old_acct_id == new_acct_id)
+    )
+    if not new_lease_id or same_lease or (same_account and not lease_gone):
+        if new_lease_id and new_lease_id != old_lease_id:
+            with suppress(Exception):
+                await pool.release(new_lease_id)
+        log.info("cold swap deferred: no distinct replacement account available")
+        return None
+    return new_lease
+
+
 async def run_session(
     provider: CliProvider,
     prompt_args: tuple[str, ...],
@@ -915,6 +978,8 @@ async def run_session(
     key_name: str | None = None,
     allow_degraded: bool = False,
     allow_swap: bool | None = None,
+    swap_mode: str | None = None,
+    max_cold_swaps: int = 5,
 ) -> int:
     cfg = _load_or_report(provider, key_name)
     if cfg is None:
@@ -965,6 +1030,20 @@ async def run_session(
             except _mitm_proxy.UpstreamError as e:
                 click.echo(f"[sp-{provider.name}] {e}", err=True)
                 return 2
+
+    try:
+        effective_swap_mode = resolve_swap_mode(
+            swap_mode=swap_mode,
+            allow_swap=allow_swap,
+            config_swap_mode=cfg.swap_mode_for(provider),
+            config_no_swap=cfg.no_swap_for(provider),
+            default_mode=("cold" if provider.name == "claude" else "hot"),
+        )
+    except ValueError as e:
+        click.echo(f"[sp-{provider.name}] {e}", err=True)
+        return 2
+    if effective_swap_mode == "cold" and provider.name != "claude":
+        effective_swap_mode = "hot"
 
     interactive = is_interactive(provider, prompt_args)
     pool = PoolHTTP(cfg, kind=f"sp-{provider.name}", allow_degraded=allow_degraded,
@@ -1028,190 +1107,196 @@ async def run_session(
                 write_credentials=lambda path, lease: _write_ph(path, lease, placeholder),
             )
 
-        # Per-session temp config dir. Holds ONLY the per-session
-        # credentials; everything else lives in `home_dir` via symlinks
-        # set up by `setup_session_dir`. The session_dir is rmtree'd on
-        # exit; symlink targets in `home_dir` persist. With a HOME overlay,
-        # `session_root` is the stand-in HOME and `session_dir` sits inside.
-        session_root = Path(tempfile.mkdtemp(prefix=f"sp-{provider.name}-"))
-        session_dir = session_root
-        real_home = Path.home()
-        overlay_since = time.time()
-        ca_dir: Path | None = None
-        try:
-            if provider.home_overlay:
-                session_dir = build_home_overlay(
-                    session_root, real_home, provider.home_overlay)
-            setup_session_dir(home_dir, session_dir, provider)
-            provider.write_credentials(
-                session_dir / provider.cred_filename, lease,
-            )
+        current_args = tuple(prompt_args)
+        known_session_id = extract_cli_resume_session_id(current_args)
+        cold_swaps_done = 0
+        pending_cold_lease_outer: dict | None = None
 
-            env = without_pool_env(os.environ)
-            if provider.config_dir_env is not None:
-                env[provider.config_dir_env] = str(session_root)
-            for k in provider.bypass_env_vars:
-                env.pop(k, None)
-            # A CLI whose credential is fixed in its env gets a loopback
-            # key-swapping proxy in front of its API traffic (see _api_proxy),
-            # unless the user already redirected it themselves.
-            spec = provider.api_proxy
-            proxy: "_api_proxy.KeySwappingProxy | None" = None
-            child_args = tuple(prompt_args)
-            swap_ready = asyncio.Event()
-            if spec is not None and not spec.opted_out(child_args):
-                async def _proxy_swap_from(lease_id: str, reason: str) -> None:
-                    await swap_ready.wait()
-                    if not live_swap:
-                        return
-                    async with swap_lock:
-                        if current["lease"]["lease_id"] != lease_id:
-                            return  # a concurrent request already moved us
-                        await _do_swap({"reason": reason})
-
-                async def _proxy_report(lease_id: str, code: str, message: str) -> None:
-                    await pool.report_error(lease_id, code, message)
-
-                proxy = _api_proxy.KeySwappingProxy(
-                    current, key_of=spec.key_of, origin_of=spec.origin_of,
-                    swap_from=_proxy_swap_from, report=_proxy_report,
-                    quota_exhausted=spec.quota_exhausted,
-                )
-                origin = await proxy.start()
-                child_args = (*spec.args_for(origin), *child_args)
-                if verbose:
-                    log.info("api proxy on %s", origin)
-            mitm: "_mitm_proxy.MitmProxy | None" = None
-            if provider.mitm is not None:
-                async def _mitm_refresh(lease_id: str) -> None:
-                    await swap_ready.wait()
-                    if current["lease"]["lease_id"] == lease_id:
-                        await _refresh_now()
-
-                async def _mitm_quota(lease_id: str, model: str) -> bool:
-                    usable = await pool.quota_check(lease_id, model)
-                    slog.event("quota_check", model=model or None, usable=usable)
-                    return usable
-
-                async def _mitm_report(lease_id: str, code: str, message: str) -> None:
-                    await pool.report_error(lease_id, code, message)
-
-                async def _mitm_swap(lease_id: str, reason: str, model: str) -> None:
-                    await swap_ready.wait()
-                    if not live_swap:
-                        return
-                    async with swap_lock:
-                        if current["lease"]["lease_id"] != lease_id:
-                            return  # a concurrent request already moved us
-                        await _do_swap({"reason": reason}, model=model or None)
-
-                ca_dir = _mitm_proxy.new_workdir()
-                mitm = _mitm_proxy.MitmProxy(
-                    current, ca=_mitm_proxy.SessionCA(ca_dir),
-                    placeholder=placeholder, refresh=_mitm_refresh,
-                    quota_check=_mitm_quota, report=_mitm_report,
-                    swap_from=_mitm_swap, upstream=upstream,
-                )
-                proxy_url = await mitm.start()
-                env.update(provider.mitm.env_for(proxy_url, str(mitm.ca.cert_path)))
-                no_proxy = _mitm_proxy.without_intercepted(
-                    env.get("NO_PROXY") or env.get("no_proxy") or "")
-                for k in ("NO_PROXY", "no_proxy"):
-                    if k in env:
-                        env[k] = no_proxy
-                if verbose:
-                    log.info("https proxy on %s%s", proxy_url,
-                             " (via your proxy)" if upstream else "")
-            # Can a swap reach the running child, AND did the caller allow
-            # mid-session cross-account swaps? Same-account `/token` refresh
-            # stays active either way; `--no-swap` / `SUB_POOL_NO_SWAP=1` /
-            # `[claude] no_swap = true` only suppresses switching to a
-            # different account mid-session (t2-4).
-            if allow_swap is not None:
-                swap_enabled = bool(allow_swap)
-            else:
-                swap_enabled = not env_flag(NO_SWAP_ENV_VAR, default=cfg.no_swap_for(provider))
-            provider_can_swap = provider.live_swap or proxy is not None or mitm is not None
-            live_swap = provider_can_swap and swap_enabled
-
-            # After the bypass strip, so a credential the lease supplies by
-            # env isn't immediately removed again.
-            if proxy is not None:
-                env.update(spec.env_for(proxy.secret))
-            elif provider.credential_env is not None:
-                env.update(provider.credential_env(lease))
-
-            # Watching the child's output is what catches an upstream auth
-            # failure the pool cannot see (a revoked access token on a
-            # still-valid grant — see _auth_watch). It requires piping, so it
-            # is off whenever stdout is a real terminal: interactive `claude`
-            # is a TUI that needs one. stdin is always inherited. What covers
-            # an interactive session instead is `on_healthy` below, which
-            # catches a token the pool rotated out from under us.
-            watch_output = _auth_watch.should_watch()
-            _pipe = asyncio.subprocess.PIPE if watch_output else None
+        async def _run_once(run_args: tuple[str, ...]) -> tuple[int, str | None, float]:
+            nonlocal usage, pending_cold_lease_outer
+            lease = current["lease"]
+            session_root = Path(tempfile.mkdtemp(prefix=f"sp-{provider.name}-"))
+            session_dir = session_root
+            real_home = Path.home()
+            overlay_since = time.time()
+            ca_dir: Path | None = None
+            observed_sid: str | None = known_session_id
             started_at = time.time()
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    bin_path, *child_args, env=env,
-                    stdout=_pipe, stderr=_pipe,
+                if provider.home_overlay:
+                    session_dir = build_home_overlay(
+                        session_root, real_home, provider.home_overlay)
+                setup_session_dir(home_dir, session_dir, provider)
+                provider.write_credentials(
+                    session_dir / provider.cred_filename, lease,
                 )
-            except BaseException:
+
+                env = without_pool_env(os.environ)
+                if provider.config_dir_env is not None:
+                    env[provider.config_dir_env] = str(session_root)
+                for k in provider.bypass_env_vars:
+                    env.pop(k, None)
+                # A CLI whose credential is fixed in its env gets a loopback
+                # key-swapping proxy in front of its API traffic (see _api_proxy),
+                # unless the user already redirected it themselves.
+                spec = provider.api_proxy
+                proxy: "_api_proxy.KeySwappingProxy | None" = None
+                child_args = tuple(run_args)
+                swap_ready = asyncio.Event()
+                if spec is not None and not spec.opted_out(child_args):
+                    async def _proxy_swap_from(lease_id: str, reason: str) -> None:
+                        await swap_ready.wait()
+                        if not live_swap:
+                            return
+                        async with swap_lock:
+                            if current["lease"]["lease_id"] != lease_id:
+                                return  # a concurrent request already moved us
+                            await _do_swap({"reason": reason})
+
+                    async def _proxy_report(lease_id: str, code: str, message: str) -> None:
+                        await pool.report_error(lease_id, code, message)
+
+                    proxy = _api_proxy.KeySwappingProxy(
+                        current, key_of=spec.key_of, origin_of=spec.origin_of,
+                        swap_from=_proxy_swap_from, report=_proxy_report,
+                        quota_exhausted=spec.quota_exhausted,
+                    )
+                    origin = await proxy.start()
+                    child_args = (*spec.args_for(origin), *child_args)
+                    if verbose:
+                        log.info("api proxy on %s", origin)
+                mitm: "_mitm_proxy.MitmProxy | None" = None
+                if provider.mitm is not None:
+                    async def _mitm_refresh(lease_id: str) -> None:
+                        await swap_ready.wait()
+                        if current["lease"]["lease_id"] == lease_id:
+                            await _refresh_now()
+
+                    async def _mitm_quota(lease_id: str, model: str) -> bool:
+                        usable = await pool.quota_check(lease_id, model)
+                        slog.event("quota_check", model=model or None, usable=usable)
+                        return usable
+
+                    async def _mitm_report(lease_id: str, code: str, message: str) -> None:
+                        await pool.report_error(lease_id, code, message)
+
+                    async def _mitm_swap(lease_id: str, reason: str, model: str) -> None:
+                        await swap_ready.wait()
+                        if not live_swap:
+                            return
+                        async with swap_lock:
+                            if current["lease"]["lease_id"] != lease_id:
+                                return  # a concurrent request already moved us
+                            await _do_swap({"reason": reason}, model=model or None)
+
+                    ca_dir = _mitm_proxy.new_workdir()
+                    mitm = _mitm_proxy.MitmProxy(
+                        current, ca=_mitm_proxy.SessionCA(ca_dir),
+                        placeholder=placeholder, refresh=_mitm_refresh,
+                        quota_check=_mitm_quota, report=_mitm_report,
+                        swap_from=_mitm_swap, upstream=upstream,
+                    )
+                    proxy_url = await mitm.start()
+                    env.update(provider.mitm.env_for(proxy_url, str(mitm.ca.cert_path)))
+                    no_proxy = _mitm_proxy.without_intercepted(
+                        env.get("NO_PROXY") or env.get("no_proxy") or "")
+                    for k in ("NO_PROXY", "no_proxy"):
+                        if k in env:
+                            env[k] = no_proxy
+                    if verbose:
+                        log.info("https proxy on %s%s", proxy_url,
+                                 " (via your proxy)" if upstream else "")
+                # Swap policy:
+                #   - "cold" (Claude default): cleanly terminate child, clone
+                #     transcript under a fresh UUID sessionId, and restart a
+                #     brand-new child process on the replacement account.
+                #   - "hot" (legacy): overwrite credentials in place mid-process.
+                #   - "off" (--no-swap / SUB_POOL_NO_SWAP=1): never swap accounts.
+                swap_enabled = effective_swap_mode != "off"
+                provider_can_swap = provider.live_swap or proxy is not None or mitm is not None
+                cold_swap_active = (effective_swap_mode == "cold") and provider_can_swap
+                live_swap = provider_can_swap and (effective_swap_mode == "hot")
+
+                # After the bypass strip, so a credential the lease supplies by
+                # env isn't immediately removed again.
                 if proxy is not None:
-                    await proxy.aclose()
-                if mitm is not None:
-                    await mitm.aclose()
-                raise
-            meter = _start_usage(provider, prompt_args, session_dir=session_dir,
-                                 pid=proc.pid, started_at=started_at)
+                    env.update(spec.env_for(proxy.secret))
+                elif provider.credential_env is not None:
+                    env.update(provider.credential_env(lease))
 
-            # Forward common signals so Ctrl-C reaches the child. Record
-            # which handlers we installed so the finally block can
-            # uninstall — leaving them set could fire against an
-            # already-exited proc, or (in tests that reuse a loop)
-            # bleed across sessions.
-            loop = asyncio.get_running_loop()
-            installed_signals: list[int] = []
-            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                watch_output = _auth_watch.should_watch()
+                _pipe = asyncio.subprocess.PIPE if watch_output else None
+                started_at = time.time()
                 try:
-                    loop.add_signal_handler(sig, lambda s=sig: _forward(proc, s))
-                except (NotImplementedError, RuntimeError):
-                    continue
-                installed_signals.append(sig)
+                    proc = await asyncio.create_subprocess_exec(
+                        bin_path, *child_args, env=env,
+                        stdout=_pipe, stderr=_pipe,
+                    )
+                except BaseException:
+                    if proxy is not None:
+                        await proxy.aclose()
+                    if mitm is not None:
+                        await mitm.aclose()
+                    raise
+                meter = _start_usage(provider, run_args, session_dir=session_dir,
+                                     pid=proc.pid, started_at=started_at)
 
-            # Background tasks: token refresh + health-driven account swap.
-            # Set by a successful swap so the expiry-anchored refresh loop
-            # re-anchors to the NEW lease's token instead of sleeping out a
-            # now-stale deadline — a swapped-in token may have far less life
-            # left than the one it replaced.
-            refresh_wake = asyncio.Event()
+                loop = asyncio.get_running_loop()
+                installed_signals: list[int] = []
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    try:
+                        loop.add_signal_handler(sig, lambda s=sig: _forward(proc, s))
+                    except (NotImplementedError, RuntimeError):
+                        continue
+                    installed_signals.append(sig)
 
-            # Serializes the two swap callers. The health watcher used to be
-            # the only one, so a plain await was enough; the auth ladder is a
-            # second, and its escalation path *causes* a health-visible
-            # failure (report-error cools the account), so the two can fire
-            # on the same incident. Concurrently, both would read the same
-            # `old_lease_id`, lease a replacement each, and the loser's lease
-            # would leak — held by the pool with nothing left pointing at it.
-            swap_lock = asyncio.Lock()
+                refresh_wake = asyncio.Event()
+                swap_lock = asyncio.Lock()
+                swap_disabled_notified: set[str] = set()
+                lease_ended_triggered = False
 
-            swap_disabled_notified: set[str] = set()
-            lease_ended_triggered = False
-
-            async def on_swap_needed(health: dict) -> Any:
-                nonlocal lease_ended_triggered
-                slog.event("unhealthy", reason=_session_log.sample(
-                    str(health.get("reason") or "unhealthy")), live_swap=live_swap)
-                if not live_swap:
-                    reason_s = (health.get("reason") or "unhealthy")[:80]
-                    if health.get("lease_gone") and not swap_enabled:
-                        if not lease_ended_triggered:
-                            lease_ended_triggered = True
-                            slog.event("lease_ended", reason=_session_log.sample(reason_s))
+                async def on_swap_needed(health: dict) -> Any:
+                    nonlocal lease_ended_triggered, pending_cold_lease_outer
+                    slog.event("unhealthy", reason=_session_log.sample(
+                        str(health.get("reason") or "unhealthy")), live_swap=live_swap)
+                    if cold_swap_active:
+                        seen_lease_id = current["lease"]["lease_id"]
+                        async with swap_lock:
+                            if pending_cold_lease_outer is not None:
+                                return STOP_WATCHING
+                            if current["lease"]["lease_id"] != seen_lease_id:
+                                return True
+                            if cold_swaps_done >= max_cold_swaps:
+                                log.warning(
+                                    "cold swap cap (%d) reached; staying on %s",
+                                    max_cold_swaps, current["lease"].get("account"),
+                                )
+                                return False
+                            new_lease = await _acquire_cold_replacement(
+                                pool, current["lease"], provider,
+                                account=chosen_account,
+                                required_model=required_model,
+                                lease_gone=bool(health.get("lease_gone")),
+                            )
+                            if new_lease is None:
+                                slog.event("swap", result="deferred",
+                                           reason=_session_log.sample(health.get("reason") or "unhealthy"))
+                                return False
+                            # Store immediately in outer scope so any Ctrl-C /
+                            # CancelledError during child shutdown still releases
+                            # the replacement lease in `run_session`'s finally.
+                            pending_cold_lease_outer = new_lease
+                            old_acct = current["lease"].get("account")
+                            new_acct = new_lease.get("account")
+                            reason_s = (health.get("reason") or "unhealthy")[:80]
+                            slog.event(
+                                "swap", result="cold_restart",
+                                from_account=old_acct, to_account=new_acct,
+                                reason=_session_log.sample(reason_s),
+                            )
                             click.echo(
-                                f"[sp-{provider.name}] lease ended on the pool ({reason_s}); "
-                                "mid-session swap is disabled (--no-swap / SUB_POOL_NO_SWAP) — "
-                                "stopping session.",
+                                f"[sp-{provider.name}] switching account {old_acct} → {new_acct} "
+                                f"via clean restart ({reason_s})…",
                                 err=True,
                             )
                             current_task = asyncio.current_task()
@@ -1220,368 +1305,423 @@ async def run_session(
                                     t.cancel()
                             if proc.returncode is None:
                                 _forward(proc, signal.SIGTERM)
-                        return HealthWatcher.STOP
-                    if not swap_enabled and provider_can_swap:
-                        lease_id = current["lease"]["lease_id"]
-                        if lease_id not in swap_disabled_notified:
-                            swap_disabled_notified.add(lease_id)
-                            click.echo(
-                                f"[sp-{provider.name}] account became unhealthy ({reason_s}); "
-                                "mid-session swap is disabled (--no-swap / SUB_POOL_NO_SWAP) — "
-                                f"restart sp-{provider.name} for a fresh account.",
-                                err=True,
-                            )
-                        if verbose:
-                            log.info("swap skipped: disabled by --no-swap / SUB_POOL_NO_SWAP (%s)",
-                                     reason_s)
-                    elif verbose:
-                        log.info("swap skipped: %s can't switch credentials "
-                                 "mid-session (%s)", provider.name, reason_s)
-                    return False
-                # Read the from-account BEFORE swap_credentials runs —
-                # the call mutates `current["lease"]` in place (that's
-                # what closes the refresh/swap race; see _swap.py).
-                seen_lease_id = current["lease"]["lease_id"]
-                async with swap_lock:
-                    if current["lease"]["lease_id"] != seen_lease_id:
-                        # Someone swapped while we waited: whatever we were
-                        # reacting to is about a lease we are no longer on.
-                        if verbose:
-                            log.info("swap skipped: already moved off %s",
-                                     seen_lease_id)
-                        return True
-                    return await _do_swap(health)
+                                async def _escalate_kill() -> None:
+                                    await asyncio.sleep(5.0)
+                                    if proc.returncode is None:
+                                        with suppress(ProcessLookupError, OSError):
+                                            proc.kill()
+                                aux.append(asyncio.create_task(
+                                    _escalate_kill(),
+                                    name=f"sp-{provider.name}-coldkill",
+                                ))
+                            return STOP_WATCHING
+                    if not live_swap:
+                        reason_s = (health.get("reason") or "unhealthy")[:80]
+                        if health.get("lease_gone") and not swap_enabled:
+                            if not lease_ended_triggered:
+                                lease_ended_triggered = True
+                                slog.event("lease_ended", reason=_session_log.sample(reason_s))
+                                click.echo(
+                                    f"[sp-{provider.name}] lease ended on the pool ({reason_s}); "
+                                    "mid-session swap is disabled (--no-swap / SUB_POOL_NO_SWAP) — "
+                                    "stopping session.",
+                                    err=True,
+                                )
+                                current_task = asyncio.current_task()
+                                for t in maintenance:
+                                    if t is not current_task:
+                                        t.cancel()
+                                if proc.returncode is None:
+                                    _forward(proc, signal.SIGTERM)
+                            return STOP_WATCHING
+                        if not swap_enabled and provider_can_swap:
+                            lease_id = current["lease"]["lease_id"]
+                            if lease_id not in swap_disabled_notified:
+                                swap_disabled_notified.add(lease_id)
+                                click.echo(
+                                    f"[sp-{provider.name}] account became unhealthy ({reason_s}); "
+                                    "mid-session swap is disabled (--no-swap / SUB_POOL_NO_SWAP) — "
+                                    f"restart sp-{provider.name} for a fresh account.",
+                                    err=True,
+                                )
+                            if verbose:
+                                log.info("swap skipped: disabled by --no-swap / SUB_POOL_NO_SWAP (%s)",
+                                         reason_s)
+                        elif verbose:
+                            log.info("swap skipped: %s can't switch credentials "
+                                     "mid-session (%s)", provider.name, reason_s)
+                        return False
+                    seen_lease_id = current["lease"]["lease_id"]
+                    async with swap_lock:
+                        if current["lease"]["lease_id"] != seen_lease_id:
+                            if verbose:
+                                log.info("swap skipped: already moved off %s",
+                                         seen_lease_id)
+                            return True
+                        return await _do_swap(health)
 
-            async def _do_swap(health: dict, model: str | None = None) -> bool:
-                old_account = current["lease"].get("account")
-                try:
-                    new = await swap_credentials(
-                        pool, current, session_dir, provider,
-                        account=chosen_account,
-                        # The failing request's own model when the proxy
-                        # knows it (agy can switch models mid-session).
-                        required_model=model or required_model,
-                    )
-                    # swap_credentials already advanced current["lease"]
-                    # (incl. token_expires_at) in its sync block; wake the
-                    # refresh loop so it re-anchors to the new expiry.
-                    refresh_wake.set()
-                    if verbose:
-                        log.info(
-                            "swapped %s → %s (reason: %s)",
-                            old_account, new.get("account"),
-                            (health.get("reason") or "unhealthy")[:80],
+                async def _do_swap(health: dict, model: str | None = None) -> bool:
+                    old_account = current["lease"].get("account")
+                    try:
+                        new = await swap_credentials(
+                            pool, current, session_dir, provider,
+                            account=chosen_account,
+                            required_model=model or required_model,
                         )
-                    slog.event("swap", result="ok", from_account=old_account,
-                               reason=_session_log.sample(health.get("reason") or "unhealthy"))
-                    return True
-                except NoSwapAvailable as e:
-                    if verbose:
-                        log.info("swap deferred: %s", e)
-                    slog.event("swap", result="deferred", message=_session_log.sample(str(e)))
-                    return False
+                        refresh_wake.set()
+                        if verbose:
+                            log.info(
+                                "swapped %s → %s (reason: %s)",
+                                old_account, new.get("account"),
+                                (health.get("reason") or "unhealthy")[:80],
+                            )
+                        slog.event("swap", result="ok", from_account=old_account,
+                                   reason=_session_log.sample(health.get("reason") or "unhealthy"))
+                        return True
+                    except NoSwapAvailable as e:
+                        if verbose:
+                            log.info("swap deferred: %s", e)
+                        slog.event("swap", result="deferred", message=_session_log.sample(str(e)))
+                        return False
 
-            # The proxy was started before the child (it needs a port to hand
-            # it), so a request can reach it before these swap helpers exist.
-            swap_ready.set()
+                swap_ready.set()
 
-            async def _refresh_now() -> bool:
-                ok = await _refresh_once(
-                    pool, current, session_dir, provider, verbose,
+                async def _refresh_now() -> bool:
+                    ok = await _refresh_once(
+                        pool, current, session_dir, provider, verbose,
+                    )
+                    if ok:
+                        refresh_wake.set()
+                    return ok
+
+                async def on_healthy(health: dict) -> None:
+                    if token_is_stale(current["lease"], health):
+                        slog.event("token_rotated_by_pool")
+                        if verbose:
+                            log.info("pool rotated %s's token; pulling the "
+                                     "current one", current["lease"].get("account"))
+                        await _refresh_now()
+
+                refresher = asyncio.create_task(
+                    _token_refresh_loop(
+                        pool, current, session_dir, provider, verbose,
+                        wake=refresh_wake,
+                    ),
+                    name=f"sp-{provider.name}-refresh",
                 )
-                if ok:
-                    # Re-anchor the scheduled loop to the token we just
-                    # installed, instead of leaving it asleep on the old
-                    # deadline.
-                    refresh_wake.set()
-                return ok
+                watcher = asyncio.create_task(
+                    HealthWatcher(
+                        fetch=lambda: pool.health(current["lease"]["lease_id"]),
+                        on_unhealthy=on_swap_needed,
+                        on_healthy=on_healthy,
+                    ).run(),
+                    name=f"sp-{provider.name}-health",
+                )
+                maintenance = [refresher, watcher]
 
-            async def on_healthy(health: dict) -> None:
-                # The account is fine, but the pool may have rotated its token
-                # — every lease on it shares one — revoking the copy on our
-                # disk. For an interactive session this is the only recovery:
-                # its output can't be watched for 401s (see _auth_watch).
-                if token_is_stale(current["lease"], health):
-                    slog.event("token_rotated_by_pool")
-                    if verbose:
-                        log.info("pool rotated %s's token; pulling the "
-                                 "current one", current["lease"].get("account"))
-                    await _refresh_now()
+                guard: _cred_guard.CredentialGuard | None = None
+                if (provider.inspect_credentials is not None
+                        and provider.credential_problem is not None):
+                    def _rewrite_credentials() -> None:
+                        if not session_dir.is_dir():
+                            session_dir.mkdir(parents=True, exist_ok=True)
+                            setup_session_dir(home_dir, session_dir, provider)
+                        provider.write_credentials(
+                            session_dir / provider.cred_filename, current["lease"],
+                        )
 
-            refresher = asyncio.create_task(
-                _token_refresh_loop(
-                    pool, current, session_dir, provider, verbose,
-                    wake=refresh_wake,
-                ),
-                name=f"sp-{provider.name}-refresh",
-            )
-            watcher = asyncio.create_task(
-                HealthWatcher(
-                    fetch=lambda: pool.health(current["lease"]["lease_id"]),
-                    on_unhealthy=on_swap_needed,
-                    on_healthy=on_healthy,
-                ).run(),
-                name=f"sp-{provider.name}-health",
-            )
-            # Everything that talks to the pool on our behalf, stopped as a
-            # unit if the pool rejects the key.
-            maintenance = [refresher, watcher]
-
-            # Keeps the credential file the child reads intact; see
-            # _cred_guard. Local only, so it isn't part of `maintenance`.
-            guard: _cred_guard.CredentialGuard | None = None
-            if (provider.inspect_credentials is not None
-                    and provider.credential_problem is not None):
-                def _rewrite_credentials() -> None:
-                    if not session_dir.is_dir():
-                        session_dir.mkdir(parents=True, exist_ok=True)
-                        setup_session_dir(home_dir, session_dir, provider)
-                    provider.write_credentials(
-                        session_dir / provider.cred_filename, current["lease"],
+                    guard = _cred_guard.CredentialGuard(
+                        path=session_dir / provider.cred_filename,
+                        current=current, provider_name=provider.name,
+                        inspect=provider.inspect_credentials,
+                        problem=provider.credential_problem,
+                        rewrite=_rewrite_credentials,
+                        slog=slog, interval_s=_cred_guard.INTERVAL_S,
                     )
 
-                guard = _cred_guard.CredentialGuard(
-                    path=session_dir / provider.cred_filename,
-                    current=current, provider_name=provider.name,
-                    inspect=provider.inspect_credentials,
-                    problem=provider.credential_problem,
-                    rewrite=_rewrite_credentials,
-                    slog=slog, interval_s=_cred_guard.INTERVAL_S,
-                )
+                aux: list[asyncio.Task] = []
+                pumps: list[asyncio.Task] = []
+                last_quota_hit: str | None = None
+                quota_reported: set[str] = set()
+                if guard is not None:
+                    aux.append(asyncio.create_task(
+                        guard.run(), name=f"sp-{provider.name}-credguard",
+                    ))
+                if meter is not None:
+                    aux.append(asyncio.create_task(
+                        _poll_usage(meter), name=f"sp-{provider.name}-usage",
+                    ))
+                if watch_output:
+                    async def _auth_report(code: str, message: str) -> None:
+                        await pool.report_error(
+                            current["lease"]["lease_id"], code, message,
+                        )
 
-            # Output-driven auth recovery. Detection runs in the pumps (sync,
-            # non-blocking); the ACTION runs in one consumer task fed by a
-            # size-1 queue, so a burst of auth errors — which is what a dead
-            # token actually produces — collapses into a single ladder step
-            # instead of spawning a task per line.
-            aux: list[asyncio.Task] = []
-            pumps: list[asyncio.Task] = []
-            if guard is not None:
-                aux.append(asyncio.create_task(
-                    guard.run(), name=f"sp-{provider.name}-credguard",
-                ))
-            if meter is not None:
-                aux.append(asyncio.create_task(
-                    _poll_usage(meter), name=f"sp-{provider.name}-usage",
-                ))
-            if watch_output:
-                async def _auth_report(code: str, message: str) -> None:
-                    await pool.report_error(
-                        current["lease"]["lease_id"], code, message,
+                    async def _auth_swap(reason: str) -> bool:
+                        return bool(await on_swap_needed({"reason": reason}))
+
+                    recovery = _auth_watch.AuthRecovery(
+                        refresh=_refresh_now,
+                        report_error=_auth_report,
+                        swap=_auth_swap,
+                        verbose=verbose,
                     )
+                    signals: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+                    blocked_hits: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=1)
 
-                async def _auth_swap(reason: str) -> bool:
-                    return await on_swap_needed({"reason": reason})
-
-                recovery = _auth_watch.AuthRecovery(
-                    refresh=_refresh_now,
-                    report_error=_auth_report,
-                    swap=_auth_swap,
-                    verbose=verbose,
-                )
-                signals: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
-
-                blocked_hits: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=1)
-
-                def _on_line(line: str) -> None:
-                    if provider.account_blocked is not None:
-                        try:
-                            blocked = provider.account_blocked(line)
-                        except Exception:  # noqa: BLE001
-                            blocked = None
-                        if blocked:
+                    def _on_line(line: str) -> None:
+                        nonlocal observed_sid
+                        if cold_swap_active:
+                            sid = extract_session_id_from_line(line)
+                            if sid is not None:
+                                observed_sid = sid
+                        if provider.account_blocked is not None:
+                            try:
+                                blocked = provider.account_blocked(line)
+                            except Exception:  # noqa: BLE001
+                                blocked = None
+                            if blocked:
+                                with suppress(asyncio.QueueFull):
+                                    blocked_hits.put_nowait((blocked, line))
+                        if _auth_watch.looks_like_auth_failure(line):
+                            slog.event("auth_signal", sample=_session_log.sample(line))
                             with suppress(asyncio.QueueFull):
-                                blocked_hits.put_nowait((blocked, line))
-                    if _auth_watch.looks_like_auth_failure(line):
-                        slog.event("auth_signal", sample=_session_log.sample(line))
-                        with suppress(asyncio.QueueFull):
-                            signals.put_nowait(line)
-                    # Not an upstream rejection — the child can't use the file
-                    # we gave it. Local fix, never the cool-and-swap ladder.
-                    if guard is not None and _cred_guard.looks_like_not_logged_in(line):
-                        slog.event("child_not_logged_in", sample=_session_log.sample(line))
-                        guard.on_child_signal("child_not_logged_in")
-                    if meter is not None:
-                        try:
-                            meter.on_line(line)
-                        except Exception as e:  # noqa: BLE001
-                            log.debug("usage line hook raised (ignored): %s", e)
+                                signals.put_nowait(line)
+                        if guard is not None and _cred_guard.looks_like_not_logged_in(line):
+                            slog.event("child_not_logged_in", sample=_session_log.sample(line))
+                            guard.on_child_signal("child_not_logged_in")
+                        if meter is not None:
+                            try:
+                                meter.on_line(line)
+                            except Exception as e:  # noqa: BLE001
+                                log.debug("usage line hook raised (ignored): %s", e)
 
-                async def _consume_signals() -> None:
-                    while True:
-                        sample = await signals.get()
-                        before = len(recovery.history)
-                        await recovery.on_signal(sample)
-                        if len(recovery.history) > before:
-                            slog.event("auth_recovery",
-                                       steps=recovery.history[before:],
-                                       attempts=recovery.actions)
+                    async def _consume_signals() -> None:
+                        while True:
+                            sample = await signals.get()
+                            before = len(recovery.history)
+                            await recovery.on_signal(sample)
+                            if len(recovery.history) > before:
+                                slog.event("auth_recovery",
+                                           steps=recovery.history[before:],
+                                           attempts=recovery.actions)
 
-                maintenance.append(asyncio.create_task(
-                    _consume_signals(), name=f"sp-{provider.name}-authrecover",
-                ))
-                aux.append(maintenance[-1])
-
-                async def _report_blocked() -> None:
-                    # Once per lease: the pool cools the account on the first
-                    # report, and a swap moves us to a new lease anyway.
-                    reported: set[str] = set()
-                    while True:
-                        code, line = await blocked_hits.get()
-                        lease_id = current["lease"]["lease_id"]
-                        if lease_id in reported:
-                            continue
-                        reported.add(lease_id)
-                        slog.event("account_blocked", code=code,
-                                   sample=_session_log.sample(line))
-                        try:
-                            await pool.report_error(lease_id, code, line.strip()[:500])
-                        except Exception as e:  # noqa: BLE001
-                            log.warning("blocked-account report failed: %s", e)
-                        why = ("verification required" if code == ACCOUNT_VERIFICATION_CODE
-                               else "its organization turned off subscription access")
-                        await on_swap_needed({
-                            "reason": f"upstream blocked the account ({why})"})
-
-                if provider.account_blocked is not None:
                     maintenance.append(asyncio.create_task(
-                        _report_blocked(), name=f"sp-{provider.name}-blocked",
+                        _consume_signals(), name=f"sp-{provider.name}-authrecover",
                     ))
                     aux.append(maintenance[-1])
 
-                # Upstream quota exhaustion, for providers that say so on
-                # stderr. Reported once per lease — the account is cooled
-                # after the first, and repeats would only re-log it — with
-                # the line itself as the message, since it names the reset
-                # time the pool cools until.
-                _on_err_line = _on_line
-                if provider.quota_exhausted is not None and proxy is None:
-                    quota_hits: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
-                    detect = provider.quota_exhausted
-
-                    def _on_err_line(line: str) -> None:
-                        _on_line(line)
-                        try:
-                            hit = detect(line)
-                        except Exception:  # noqa: BLE001
-                            hit = False
-                        if hit:
-                            with suppress(asyncio.QueueFull):
-                                quota_hits.put_nowait(line)
-
-                    async def _report_quota() -> None:
+                    async def _report_blocked() -> None:
                         reported: set[str] = set()
                         while True:
-                            line = await quota_hits.get()
+                            code, line = await blocked_hits.get()
                             lease_id = current["lease"]["lease_id"]
                             if lease_id in reported:
                                 continue
                             reported.add(lease_id)
+                            slog.event("account_blocked", code=code,
+                                       sample=_session_log.sample(line))
+                            try:
+                                await pool.report_error(lease_id, code, line.strip()[:500])
+                            except Exception as e:  # noqa: BLE001
+                                log.warning("blocked-account report failed: %s", e)
+                            why = ("verification required" if code == ACCOUNT_VERIFICATION_CODE
+                                   else "its organization turned off subscription access")
+                            await on_swap_needed({
+                                "reason": f"upstream blocked the account ({why})"})
+
+                    if provider.account_blocked is not None:
+                        maintenance.append(asyncio.create_task(
+                            _report_blocked(), name=f"sp-{provider.name}-blocked",
+                        ))
+                        aux.append(maintenance[-1])
+
+                    _on_out_line = _on_line
+                    _on_err_line = _on_line
+                    if provider.quota_exhausted is not None and proxy is None:
+                        quota_hits: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+                        detect = provider.quota_exhausted
+
+                        def _with_quota(line: str) -> None:
+                            nonlocal last_quota_hit
+                            _on_line(line)
+                            try:
+                                hit = detect(line)
+                            except Exception:  # noqa: BLE001
+                                hit = False
+                            if hit:
+                                last_quota_hit = line
+                                with suppress(asyncio.QueueFull):
+                                    quota_hits.put_nowait(line)
+
+                        _on_out_line = _with_quota
+                        _on_err_line = _with_quota
+
+                        async def _report_quota() -> None:
+                            while True:
+                                line = await quota_hits.get()
+                                lease_id = current["lease"]["lease_id"]
+                                if lease_id in quota_reported:
+                                    continue
+                                quota_reported.add(lease_id)
+                                try:
+                                    await pool.report_error(
+                                        lease_id, "RateLimit", line.strip()[:500])
+                                except Exception as e:  # noqa: BLE001
+                                    log.warning("quota report failed: %s", e)
+                                    slog.event("quota_reported", result="failed",
+                                               **_session_log.error_fields(e))
+                                else:
+                                    slog.event("quota_reported", result="ok",
+                                               sample=_session_log.sample(line))
+                                    if verbose:
+                                        log.info("reported quota exhaustion on %s",
+                                                 current["lease"].get("account"))
+                                if cold_swap_active:
+                                    await on_swap_needed({"reason": "upstream quota exhausted"})
+
+                        maintenance.append(asyncio.create_task(
+                            _report_quota(), name=f"sp-{provider.name}-quota",
+                        ))
+                        aux.append(maintenance[-1])
+
+                    for stream, sink, hook in (
+                        (proc.stdout, _auth_watch.stdout_sink(), _on_out_line),
+                        (proc.stderr, _auth_watch.stderr_sink(), _on_err_line),
+                    ):
+                        if stream is None:
+                            continue
+                        t = asyncio.create_task(
+                            _auth_watch.pump(stream, sink, hook),
+                            name=f"sp-{provider.name}-pump",
+                        )
+                        pumps.append(t)
+                        aux.append(t)
+
+                def _on_key_rejected(status: int) -> None:
+                    pool.on_key_rejected = None
+                    slog.event("key_rejected", status=status)
+                    click.echo(
+                        f"[sp-{provider.name}] API key rejected by the pool "
+                        f"({status}) — stopping lease maintenance. The session "
+                        f"keeps its current credential until it expires; check "
+                        f"the key with `sp-{provider.name} --setup`.",
+                        err=True,
+                    )
+                    for t in maintenance:
+                        t.cancel()
+
+                pool.on_key_rejected = _on_key_rejected
+
+                try:
+                    exit_code = await proc.wait()
+                    slog.event("child_exit", code=exit_code,
+                               duration_s=round(time.time() - started_at, 1))
+                    if pumps:
+                        with suppress(Exception):
+                            await asyncio.wait_for(
+                                asyncio.gather(*pumps, return_exceptions=True),
+                                timeout=5.0,
+                            )
+                    # If the child exited right after printing a quota/429 error
+                    # (common in scripted `sp-claude -p`), `_report_quota` may
+                    # not have run before `finally` cancels `aux`. Handle the
+                    # report and cold-swap synchronously here so fast-exiting
+                    # runs still recover cleanly onto a healthy account.
+                    if (
+                        last_quota_hit is not None
+                        and (exit_code != 0 or last_quota_hit.lstrip().startswith("{"))
+                    ):
+                        lease_id = current["lease"]["lease_id"]
+                        if lease_id not in quota_reported:
+                            quota_reported.add(lease_id)
                             try:
                                 await pool.report_error(
-                                    lease_id, "RateLimit", line.strip()[:500])
+                                    lease_id, "RateLimit", last_quota_hit.strip()[:500],
+                                )
                             except Exception as e:  # noqa: BLE001
                                 log.warning("quota report failed: %s", e)
                                 slog.event("quota_reported", result="failed",
                                            **_session_log.error_fields(e))
                             else:
                                 slog.event("quota_reported", result="ok",
-                                           sample=_session_log.sample(line))
-                                if verbose:
-                                    log.info("reported quota exhaustion on %s",
-                                             current["lease"].get("account"))
-
-                    maintenance.append(asyncio.create_task(
-                        _report_quota(), name=f"sp-{provider.name}-quota",
-                    ))
-                    aux.append(maintenance[-1])
-
-                for stream, sink, hook in (
-                    (proc.stdout, _auth_watch.stdout_sink(), _on_line),
-                    (proc.stderr, _auth_watch.stderr_sink(), _on_err_line),
-                ):
-                    if stream is None:
-                        continue
-                    t = asyncio.create_task(
-                        _auth_watch.pump(stream, sink, hook),
-                        name=f"sp-{provider.name}-pump",
-                    )
-                    pumps.append(t)
-                    aux.append(t)
-
-            def _on_key_rejected(status: int) -> None:
-                # A revoked / expired key fails every call; retrying just
-                # polls a dead key forever. Report once and stop.
-                pool.on_key_rejected = None
-                slog.event("key_rejected", status=status)
-                click.echo(
-                    f"[sp-{provider.name}] API key rejected by the pool "
-                    f"({status}) — stopping lease maintenance. The session "
-                    f"keeps its current credential until it expires; check "
-                    f"the key with `sp-{provider.name} --setup`.",
-                    err=True,
-                )
-                for t in maintenance:
-                    t.cancel()
-
-            pool.on_key_rejected = _on_key_rejected
-
-            try:
-                exit_code = await proc.wait()
-                slog.event("child_exit", code=exit_code,
-                           duration_s=round(time.time() - started_at, 1))
-                # The child can exit with bytes still in the pipe buffers.
-                # Let the pumps run to EOF so the caller sees every byte,
-                # but never hang the exit on a stuck reader.
-                if pumps:
-                    with suppress(Exception):
-                        await asyncio.wait_for(
-                            asyncio.gather(*pumps, return_exceptions=True),
-                            timeout=5.0,
-                        )
-                # Before the finally below removes session_dir: the claude
-                # transcripts are read through it.
-                if meter is not None:
-                    usage = await _usage.collect(meter.total)
-                    if verbose and usage is not None:
-                        log.info("session usage: %d in / %d out tokens",
-                                 usage["input_tokens"], usage["output_tokens"])
+                                           sample=_session_log.sample(last_quota_hit))
+                        if cold_swap_active and pending_cold_lease_outer is None:
+                            await on_swap_needed({"reason": "upstream quota exhausted"})
+                    if meter is not None:
+                        usage = await _usage.collect(meter.total)
+                        if verbose and usage is not None:
+                            log.info("session usage: %d in / %d out tokens",
+                                     usage["input_tokens"], usage["output_tokens"])
+                finally:
+                    for sig in installed_signals:
+                        with suppress(NotImplementedError, RuntimeError):
+                            loop.remove_signal_handler(sig)
+                    pool.on_key_rejected = None
+                    refresher.cancel()
+                    watcher.cancel()
+                    for t in aux:
+                        t.cancel()
+                    for t in (refresher, watcher, *aux):
+                        with suppress(asyncio.CancelledError, Exception):
+                            await t
+                    if proxy is not None:
+                        with suppress(Exception):
+                            await proxy.aclose()
+                    if mitm is not None:
+                        with suppress(Exception):
+                            await mitm.aclose()
             finally:
-                for sig in installed_signals:
-                    with suppress(NotImplementedError, RuntimeError):
-                        loop.remove_signal_handler(sig)
-                pool.on_key_rejected = None
-                refresher.cancel()
-                watcher.cancel()
-                for t in aux:
-                    t.cancel()
-                for t in (refresher, watcher, *aux):
-                    with suppress(asyncio.CancelledError, Exception):
-                        await t
-                if proxy is not None:
-                    with suppress(Exception):
-                        await proxy.aclose()
-                if mitm is not None:
-                    with suppress(Exception):
-                        await mitm.aclose()
-        finally:
-            preserved: Path | None = None
-            with suppress(Exception):
-                preserved = commit_session_to_home(session_dir, home_dir, provider)
-            if provider.home_overlay:
+                preserved: Path | None = None
                 with suppress(Exception):
-                    commit_home_overlay(session_root, real_home,
-                                        provider.home_overlay, overlay_since)
-            _cleanup_session_root(session_root, session_dir, provider, preserved)
-            if ca_dir is not None:
-                shutil.rmtree(ca_dir, ignore_errors=True)
-        # A child killed by signal N reports -N; exit as a shell would (128+N),
-        # not sys.exit(-N) → 256-N, which reads as an ordinary failure.
-        return 128 - exit_code if exit_code < 0 else exit_code
+                    preserved = commit_session_to_home(session_dir, home_dir, provider)
+                if provider.home_overlay:
+                    with suppress(Exception):
+                        commit_home_overlay(session_root, real_home,
+                                            provider.home_overlay, overlay_since)
+                _cleanup_session_root(session_root, session_dir, provider, preserved)
+                if ca_dir is not None:
+                    shutil.rmtree(ca_dir, ignore_errors=True)
+            return exit_code, observed_sid, started_at
+
+        while True:
+            exit_code, observed_sid, run_started_at = await _run_once(
+                current_args,
+            )
+            if pending_cold_lease_outer is None:
+                return 128 - exit_code if exit_code < 0 else exit_code
+            # Promote the replacement lease before releasing the old one so the
+            # outer finally always cleans up the live lease if anything fails.
+            next_lease = pending_cold_lease_outer
+            pending_cold_lease_outer = None
+            old_lease_id = current["lease"]["lease_id"]
+            old_usage = usage
+            usage = None
+            current["lease"] = next_lease
+            await pool.release(old_lease_id, usage=old_usage)
+
+            # Clone the transcript under a brand-new UUID sessionId so the
+            # restarted claude process resumes full conversation history via
+            # `--resume <new_uuid>` without `--fork-session` or session linkage.
+            old_sid = observed_sid or find_latest_claude_session_id(
+                home_dir, since=run_started_at - 1.0, cwd=_cwd(),
+            )
+            new_sid = (
+                clone_claude_session_with_new_id(home_dir, old_session_id=old_sid)
+                if old_sid else None
+            )
+            known_session_id = new_sid or old_sid
+            current_args = build_claude_cold_resume_args(
+                prompt_args, new_sid, scripted=not interactive,
+            )
+            cold_swaps_done += 1
     except BaseException as e:
         slog.event("session_error", **_session_log.error_fields(e))
         raise
     finally:
+        if pending_cold_lease_outer is not None:
+            with suppress(Exception):
+                await pool.release(pending_cold_lease_outer["lease_id"])
         if current is not None:
             await pool.release(current["lease"]["lease_id"], usage=usage)
             slog.event("released", usage=None if usage is None else {
