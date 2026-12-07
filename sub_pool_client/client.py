@@ -62,7 +62,9 @@ from sub_pool_client._health_watcher import HealthWatcher
 from sub_pool_client._shared import (
     shielded_cleanup,
     error_fields,
+    NO_SWAP_ENV_VAR,
     POOL_ENV_VARS,
+    env_flag,
     CLAUDE_BYPASS_ENV_VARS,
     check_claude_settings_conflicts,
     LeaseRequestId,
@@ -70,6 +72,7 @@ from sub_pool_client._shared import (
     cleanup_dir,
     cleanup_dir_if_released,
     dir_key,
+    fixed_request_key,
     jittered,
     locked_meta,
     next_refresh_sleep,
@@ -86,6 +89,7 @@ from sub_pool_client.errors import (
     PoolAuthError,
     PoolConnectionError,
     PoolError,
+    PoolLeaseEndedError,
     PoolUpstreamError,
 )
 
@@ -112,6 +116,7 @@ class PooledClient(ClaudeSDKClient):
         required_features: list[str] | None = None,
         http_client: httpx.AsyncClient | None = None,
         health_interval_s: float = 30.0,
+        allow_account_swap: bool | None = None,
     ):
         self._pool_url = (pool_url or os.environ.get("SUB_POOL_URL", "")).rstrip("/")
         self._api_key = api_key or os.environ.get("SUB_POOL_KEY", "")
@@ -129,6 +134,15 @@ class PooledClient(ClaudeSDKClient):
         self._required_model = required_model
         self._required_features = list(required_features or [])
         self._health_interval_s = health_interval_s
+        # Mid-session cross-account swap toggle (t2-4). When False, same-account
+        # token refresh (_poll_loop / _on_healthy) stays active, while
+        # _on_unhealthy refuses to swap onto a different account mid-session.
+        self._allow_account_swap = (
+            (not env_flag(NO_SWAP_ENV_VAR, default=False))
+            if allow_account_swap is None
+            else bool(allow_account_swap)
+        )
+        self._swap_disabled_logged_lease: str | None = None
 
         # Caller-supplied options are never mutated; we copy to attach env.
         self._base_options = copy.copy(options) if options else ClaudeAgentOptions()
@@ -162,6 +176,8 @@ class PooledClient(ClaudeSDKClient):
         self._health_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._key_rejected = False
+        self._lease_ended_error: PoolLeaseEndedError | None = None
+        self._lease_ended_event = asyncio.Event()
         # Set by a health swap to interrupt the poll loop's (possibly
         # multi-hour) sleep so it reschedules against the NEW account's token
         # expiry — otherwise a swap to a shorter-lived token could expire
@@ -170,6 +186,8 @@ class PooledClient(ClaudeSDKClient):
 
     # ============================================================ lifecycle
     async def __aenter__(self) -> "PooledClient":
+        self._lease_ended_error = None
+        self._lease_ended_event.clear()
         key = dir_key(
             pool_url=self._pool_url,
             api_key=self._api_key,
@@ -177,6 +195,7 @@ class PooledClient(ClaudeSDKClient):
             user_id=self._user_id,
             required_model=self._required_model,
             required_features=self._required_features,
+            allow_account_swap=self._allow_account_swap,
         )
         await sweep_stale_dirs_once()
         self._dir = shared_dir(key)
@@ -263,20 +282,64 @@ class PooledClient(ClaudeSDKClient):
         await shielded_cleanup(self._leave_lease(exc),
                                self._http.aclose() if self._owned_http else None)
 
+    def _raise_if_lease_ended(self) -> None:
+        if self._lease_ended_error is not None:
+            raise self._lease_ended_error
+
+    async def query(self, *args: Any, **kwargs: Any) -> Any:
+        self._raise_if_lease_ended()
+        return await ClaudeSDKClient.query(self, *args, **kwargs)
+
     async def receive_messages(self) -> AsyncIterator[Any]:
         """`ClaudeSDKClient.receive_messages`, noting each ResultMessage's
         usage on the way past (`receive_response` reads through here too).
         Only what the caller consumes is seen: a result nobody reads isn't
-        counted."""
-        async for message in ClaudeSDKClient.receive_messages(self):
-            try:
-                if isinstance(message, ResultMessage):
-                    self._usage.observe_message(message)
-                elif _ConversationReset and isinstance(message, _ConversationReset):
-                    self._usage.reset()
-            except Exception as e:  # noqa: BLE001
-                log.debug("usage: message not counted (%s)", e)
-            yield message
+        counted. In fixed-account mode (`allow_account_swap=False`), aborts
+        with `PoolLeaseEndedError` as soon as the pool ends the lease."""
+        self._raise_if_lease_ended()
+        ait = ClaudeSDKClient.receive_messages(self).__aiter__()
+        try:
+            while True:
+                self._raise_if_lease_ended()
+                next_task = asyncio.create_task(ait.__anext__())
+                ended_task = asyncio.create_task(self._lease_ended_event.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        (next_task, ended_task),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except BaseException:
+                    for t in (next_task, ended_task):
+                        t.cancel()
+                    with contextlib.suppress(BaseException):
+                        await asyncio.gather(next_task, ended_task, return_exceptions=True)
+                    raise
+                for t in pending:
+                    t.cancel()
+                with contextlib.suppress(BaseException):
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if self._lease_ended_error is not None:
+                    if next_task in done:
+                        with contextlib.suppress(BaseException):
+                            next_task.exception()
+                    raise self._lease_ended_error
+                try:
+                    message = next_task.result()
+                except StopAsyncIteration:
+                    break
+                try:
+                    if isinstance(message, ResultMessage):
+                        self._usage.observe_message(message)
+                    elif _ConversationReset and isinstance(message, _ConversationReset):
+                        self._usage.reset()
+                except Exception as e:  # noqa: BLE001
+                    log.debug("usage: message not counted (%s)", e)
+                yield message
+        finally:
+            aclose = getattr(ait, "aclose", None)
+            if aclose is not None:
+                with contextlib.suppress(Exception):
+                    await aclose()
 
     def _take_usage(self) -> dict | None:
         """This holder's usage, handed over once: re-entering the client
@@ -493,8 +556,8 @@ class PooledClient(ClaudeSDKClient):
                 lease_id_before = self._lease_id
                 try:
                     await self._pull_token()
-                except PoolAuthError:
-                    return  # key rejected; _on_key_rejected stopped maintenance
+                except (PoolAuthError, PoolLeaseEndedError):
+                    return  # key rejected or lease ended; maintenance stopped
                 except Exception as e:  # noqa: BLE001
                     # If a swap rotated us mid-poll, this failure is just the
                     # OLD lease's 410 — don't clobber the new expiry the swap
@@ -559,10 +622,18 @@ class PooledClient(ClaudeSDKClient):
             raise PoolAuthError(f"HTTP{r.status_code}", "authorization failed")
         if r.status_code >= 400:
             detail = _detail_or_text(r)
-            raise PoolUpstreamError(
-                str(detail.get("code") or f"HTTP{r.status_code}"),
-                str(detail.get("message") or r.text[:500]),
-            )
+            code = str(detail.get("code") or f"HTTP{r.status_code}")
+            msg = str(detail.get("message") or r.text[:500])
+            if not self._allow_account_swap and r.status_code in (404, 410):
+                await self._on_lease_gone({
+                    "healthy": False,
+                    "state": "gone",
+                    "lease_gone": True,
+                    "status_code": r.status_code,
+                    "reason": msg or f"lease gone ({r.status_code})",
+                })
+                raise self._lease_ended_error or PoolLeaseEndedError(code, msg)
+            raise PoolUpstreamError(code, msg)
         return r.json()
 
     # ============================================================ health swap
@@ -635,17 +706,58 @@ class PooledClient(ClaudeSDKClient):
                  self._lease_account)
         try:
             await self._pull_token()
-        except PoolAuthError:
-            return  # key rejected; _on_key_rejected stopped maintenance
+        except (PoolAuthError, PoolLeaseEndedError):
+            return  # key rejected or lease ended; maintenance stopped
         except Exception as e:  # noqa: BLE001
             # The next health tick sees the same mismatch and tries again.
             log.warning("pulling the rotated token failed: %s", e)
 
-    async def _on_unhealthy(self, health: dict) -> None:
+    async def _on_lease_gone(self, health: dict) -> None:
+        """Fixed-account mode received 410/404 (lease ended on server).
+
+        Without mid-session swap, the session cannot re-lease a replacement
+        account. Record `PoolLeaseEndedError`, wake/abort any in-flight
+        `receive_messages()` / `query()` call, stop background maintenance, and
+        interrupt the underlying SDK subprocess so long-running jobs stop
+        promptly instead of continuing on a dead lease.
+        """
+        reason = str(health.get("reason") or "lease ended on the pool")
+        if self._lease_ended_error is None:
+            self._lease_ended_error = PoolLeaseEndedError("LeaseEnded", reason)
+            self._lease_ended_event.set()
+            log.error(
+                "lease %s on account %s ended (%s) while mid-session account swap "
+                "is disabled (allow_account_swap=False / %s) — stopping session",
+                self._lease_id, self._lease_account, reason, NO_SWAP_ENV_VAR,
+            )
+        current = asyncio.current_task()
+        for t in (self._poll_task, self._health_task, self._heartbeat_task):
+            if t is not None and t is not current:
+                t.cancel()
+        if self._sdk_inited:
+            with contextlib.suppress(Exception):
+                await self.interrupt()
+
+    async def _on_unhealthy(self, health: dict) -> Any:
+        if not self._allow_account_swap:
+            if health.get("lease_gone"):
+                await self._on_lease_gone(health)
+                return HealthWatcher.STOP
+            reason = str(health.get("reason") or "unhealthy")
+            if self._swap_disabled_logged_lease != self._lease_id:
+                self._swap_disabled_logged_lease = self._lease_id
+                log.warning(
+                    "account %s became unhealthy (%s); mid-session account swap "
+                    "is disabled (allow_account_swap=False / %s) — open a new "
+                    "PooledClient session for a fresh account",
+                    self._lease_account, reason, NO_SWAP_ENV_VAR,
+                )
+            return None
         await self._swap_account(
             reason=str(health.get("reason") or "unhealthy"),
             lease_gone=bool(health.get("lease_gone")),
         )
+        return None
 
     def _write_lease_files(
         self, lease: dict, bundle: dict, *, account_changed: bool,
@@ -778,6 +890,15 @@ class PooledClient(ClaudeSDKClient):
     # ============================================================ HTTP
     async def _post_lease(self, request_id: str) -> dict:
         body: dict[str, Any] = {"provider": "claude", "request_id": request_id}
+        wire_request_key: str | None = None
+        if self._request_id_req and not self._allow_account_swap:
+            # New servers keep the caller's ID for tracing and deduplicate it
+            # separately from ordinary requests. Older servers only read
+            # request_id, so give them a stable, directory-scoped retry key.
+            assert self._dir is not None
+            wire_request_key = await asyncio.to_thread(fixed_request_key, self._dir, request_id)
+            body["request_id"] = wire_request_key
+            body["fixed_request_id"] = request_id
         if self._user_id:
             body["user_id"] = self._user_id
         if self._required_model:
@@ -807,7 +928,18 @@ class PooledClient(ClaudeSDKClient):
                 str(detail.get("message") or r.text[:500]),
             )
         self._lease_rid.retire()
-        return r.json()
+        data = r.json()
+        # Rolling-upgrade compatibility: an older server (pre-schema-34) ignores
+        # `fixed_request_id` and echoes back our hashed wire retry key in
+        # `request_id`. Restore the caller's business request_id so
+        # `PooledClient.request_id` keeps the caller's ID instead of the hash.
+        if (
+            wire_request_key is not None
+            and isinstance(data, dict)
+            and data.get("request_id") == wire_request_key
+        ):
+            data["request_id"] = request_id
+        return data
 
     async def _delete_lease(
         self, lease_id: str, exc: BaseException | None,
@@ -877,6 +1009,14 @@ class PooledClient(ClaudeSDKClient):
     @property
     def request_id(self) -> str | None:
         return self._lease_request_id
+
+    @property
+    def lease_ended(self) -> bool:
+        return self._lease_ended_error is not None
+
+    @property
+    def lease_ended_error(self) -> PoolLeaseEndedError | None:
+        return self._lease_ended_error
 
 
 def _patch_access_token(dir_: Path, new_access: str, new_expires_s: float) -> None:

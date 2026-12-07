@@ -384,7 +384,8 @@ class AuthRecovery:
             except Exception as e:  # noqa: BLE001
                 log.warning("report_error raised: %s", e)
             try:
-                await self._swap("upstream auth failure")
+                swapped = await self._swap("upstream auth failure")
             except Exception as e:  # noqa: BLE001
                 log.warning("auth-triggered swap raised: %s", e)
-            self.history.append("swap")
+            else:
+                self.history.append("swap-skipped" if swapped is False else "swap")

@@ -43,5 +43,9 @@ class PoolUpstreamError(PoolError):
     """
 
 
+class PoolLeaseEndedError(PoolUpstreamError):
+    """The pool ended this lease (410/404) while mid-session swap is disabled."""
+
+
 class PoolProtocolError(PoolError):
     """Pool returned an event we could not interpret."""

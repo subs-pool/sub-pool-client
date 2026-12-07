@@ -5,6 +5,7 @@ from sub_pool_client.errors import (
     PoolAuthError,
     PoolConnectionError,
     PoolError,
+    PoolLeaseEndedError,
     PoolProtocolError,
     PoolUpstreamError,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "PoolConnectionError",
     "PoolAuthError",
     "PoolAcquireTimeoutError",
+    "PoolLeaseEndedError",
     "PoolUpstreamError",
     "PoolProtocolError",
 ]

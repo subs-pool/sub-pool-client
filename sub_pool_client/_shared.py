@@ -107,6 +107,22 @@ RELEASE_ATTEMPTS = 3
 # model can run `env` (in a Harbor sandbox, trivially), and the key leases
 # every account in its sub-pool. The child has its own leased credential.
 POOL_ENV_VARS = ("SUB_POOL_KEY", "SUB_POOL_URL", "SUB_POOL_KEY_NAME")
+NO_SWAP_ENV_VAR = "SUB_POOL_NO_SWAP"
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment flag (1/true/yes/on vs 0/false/no/off)."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 CLAUDE_BYPASS_ENV_VARS = (
     "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN", "OTEL_RESOURCE_INCLUDE_HOST",
@@ -413,13 +429,17 @@ def dir_key(
     user_id: str | None = None,
     required_model: str | None = None,
     required_features: list[str] | None = None,
+    allow_account_swap: bool = True,
 ) -> str:
     """Deterministic short hash. Same inputs → same shared dir → two
     concurrent PooledClient instances meet.
 
-    Everything that narrows which account the pool may pick belongs here:
-    a client asking for features X joining a lease issued without them
-    would get an account the pool never checked for X."""
+    Everything that narrows which account the pool may pick or how the lease
+    may mutate mid-session belongs here: a client asking for features X joining
+    a lease issued without them would get an account the pool never checked for
+    X, and a client with `allow_account_swap=False` sharing a dir with a
+    swap-enabled leader would silently have its credentials rewritten onto a
+    different account mid-session."""
     parts = [
         provider or "claude",
         pool_url.rstrip("/"),
@@ -430,6 +450,10 @@ def dir_key(
     if required_features:
         # Appended only when set, so existing feature-less dirs keep their key.
         parts.append(",".join(sorted(set(required_features))))
+    if not allow_account_swap:
+        # Appended only when swap is disabled, so existing default dirs keep
+        # their key while no-swap clients get an isolated lease and directory.
+        parts.append("\x00no_swap")
     digest = hashlib.sha256("|".join(parts).encode()).hexdigest()
     return digest[:24]
 
@@ -440,6 +464,24 @@ def shared_dir(key: str, root: Path | None = None) -> Path:
     # Also tightens a dir an older client created 0755.
     os.chmod(d, 0o700)
     return d
+
+
+def fixed_request_key(directory: Path, request_id: str) -> str:
+    """Scope retries to the filesystem whose holders release this lease."""
+    # The per-lease directory is removed after a failed POST, including when
+    # only the response was lost. Its parent survives retries and restarts.
+    path = directory.parent / ".lease-owner"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as owner_file:
+        fcntl.flock(owner_file, fcntl.LOCK_EX)
+        owner = owner_file.read(16)
+        if len(owner) != 16:
+            owner = uuid.uuid4().bytes
+            owner_file.seek(0)
+            owner_file.write(owner)
+            owner_file.flush()
+            os.fsync(owner_file.fileno())
+    return hashlib.sha256(owner + directory.name.encode() + b"\0" + request_id.encode()).hexdigest()
 
 
 @dataclass

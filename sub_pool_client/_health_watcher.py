@@ -29,6 +29,9 @@ class HealthWatcher:
     # Consecutive re-lease attempts for a gone lease before giving up; the
     # tick interval doubles after each one that didn't bring the lease back.
     MAX_REACQUIRE_ATTEMPTS = 5
+    # Sentinel returned by `on_unhealthy` to stop watching immediately (e.g.
+    # fixed-account / --no-swap mode when the server ends the lease with 410).
+    STOP = object()
 
     def __init__(
         self,
@@ -91,10 +94,11 @@ class HealthWatcher:
                         return
                     reacquires += 1
                     try:
-                        await self._on_unhealthy({
+                        res = await self._on_unhealthy({
                             "healthy": False,
                             "state": "gone",
                             "lease_gone": True,
+                            "status_code": e.response.status_code,
                             "reason": f"lease gone ({e.response.status_code}); "
                                       f"re-leasing",
                         })
@@ -103,6 +107,9 @@ class HealthWatcher:
                     except Exception as ex:  # noqa: BLE001
                         log.warning("re-lease after %s raised: %s",
                                     e.response.status_code, ex)
+                    else:
+                        if res is self.STOP:
+                            return
                     continue
                 # Other 4xx/5xx — log and keep going.
                 log.debug("health probe http error: %s", e)
@@ -126,8 +133,11 @@ class HealthWatcher:
                 continue
 
             try:
-                await self._on_unhealthy(data)
+                res = await self._on_unhealthy(data)
             except asyncio.CancelledError:
                 return
             except Exception as e:  # noqa: BLE001
                 log.warning("on_unhealthy handler raised: %s", e)
+            else:
+                if res is self.STOP:
+                    return

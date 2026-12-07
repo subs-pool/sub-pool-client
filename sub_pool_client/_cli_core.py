@@ -33,10 +33,12 @@ from sub_pool_client._client_id import client_version
 from sub_pool_client._cli_provider import ACCOUNT_VERIFICATION_CODE, CliProvider, is_interactive
 from sub_pool_client._health_watcher import HealthWatcher
 from sub_pool_client._shared import (
+    NO_SWAP_ENV_VAR,
     POOL_ENV_VARS,
     without_pool_env,
     LeaseRequestId,
     check_pool_url,
+    env_flag,
     next_refresh_sleep,
     release_lease,
     token_is_stale,
@@ -121,6 +123,14 @@ class Config:
     def default_account_for(self, provider: CliProvider) -> str | None:
         return (self._per_provider.get(provider.name, {}).get("default_account")
                 or None)
+
+    def no_swap_for(self, provider: CliProvider) -> bool:
+        raw = self._per_provider.get(provider.name, {}).get("no_swap")
+        if raw is None:
+            return False
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
     def merged_provider_section(
         self, provider: CliProvider, *, bin_override: str | None = None,
@@ -211,6 +221,9 @@ class Config:
             for key in ("bin", "default_account"):
                 if section.get(key) is not None:
                     body += f"{key} = {_toml_str(str(section[key]))}\n"
+            if section.get("no_swap") is not None:
+                ns = str(section["no_swap"]).strip().lower() in ("1", "true", "yes", "on")
+                body += f"no_swap = {'true' if ns else 'false'}\n"
         # Create at 0o600 atomically — never a readable window for the
         # api_key — and fchmod after for the existing-file case.
         fd = os.open(str(CONFIG_PATH),
@@ -409,6 +422,22 @@ def capacity_lines(d: dict) -> list[str]:
         lines.append(f"  max concurrent {d['limit']} · in use {d.get('active', 0)} · "
                      f"free {d.get('free', 0)}"
                      + (f" · {d['full_accounts']} account(s) full" if d.get("full_accounts") else ""))
+    blocked = int(d.get("ip_blocked_accounts") or 0)
+    if blocked > 0:
+        usable = int(d.get("usable_accounts", max(0, n - blocked)))
+        ip_cap = int(d.get("max_distinct_ips") or 1)
+        usable_free = d.get("usable_free")
+        if usable <= 0:
+            lines.append(
+                f"  usable from your IP: 0 of {n} account(s) "
+                f"({blocked} in use by another IP; limit {ip_cap} IP/account)"
+            )
+        else:
+            free_part = "unlimited" if usable_free is None else f"free {usable_free}"
+            lines.append(
+                f"  usable from your IP: {usable} of {n} account(s) · {free_part} "
+                f"({blocked} in use by another IP; limit {ip_cap} IP/account)"
+            )
     if d.get("degraded"):
         lines.append(
             f"  {d['degraded']} account(s) marked degraded (throttled) — "
@@ -885,6 +914,7 @@ async def run_session(
     verbose: bool,
     key_name: str | None = None,
     allow_degraded: bool = False,
+    allow_swap: bool | None = None,
 ) -> int:
     cfg = _load_or_report(provider, key_name)
     if cfg is None:
@@ -1032,6 +1062,8 @@ async def run_session(
             if spec is not None and not spec.opted_out(child_args):
                 async def _proxy_swap_from(lease_id: str, reason: str) -> None:
                     await swap_ready.wait()
+                    if not live_swap:
+                        return
                     async with swap_lock:
                         if current["lease"]["lease_id"] != lease_id:
                             return  # a concurrent request already moved us
@@ -1066,6 +1098,8 @@ async def run_session(
 
                 async def _mitm_swap(lease_id: str, reason: str, model: str) -> None:
                     await swap_ready.wait()
+                    if not live_swap:
+                        return
                     async with swap_lock:
                         if current["lease"]["lease_id"] != lease_id:
                             return  # a concurrent request already moved us
@@ -1088,8 +1122,17 @@ async def run_session(
                 if verbose:
                     log.info("https proxy on %s%s", proxy_url,
                              " (via your proxy)" if upstream else "")
-            # Can a swap reach the running child? Through a proxy, yes.
-            live_swap = provider.live_swap or proxy is not None or mitm is not None
+            # Can a swap reach the running child, AND did the caller allow
+            # mid-session cross-account swaps? Same-account `/token` refresh
+            # stays active either way; `--no-swap` / `SUB_POOL_NO_SWAP=1` /
+            # `[claude] no_swap = true` only suppresses switching to a
+            # different account mid-session (t2-4).
+            if allow_swap is not None:
+                swap_enabled = bool(allow_swap)
+            else:
+                swap_enabled = not env_flag(NO_SWAP_ENV_VAR, default=cfg.no_swap_for(provider))
+            provider_can_swap = provider.live_swap or proxy is not None or mitm is not None
+            live_swap = provider_can_swap and swap_enabled
 
             # After the bypass strip, so a credential the lease supplies by
             # env isn't immediately removed again.
@@ -1152,18 +1195,49 @@ async def run_session(
             # would leak — held by the pool with nothing left pointing at it.
             swap_lock = asyncio.Lock()
 
-            async def on_swap_needed(health: dict) -> None:
+            swap_disabled_notified: set[str] = set()
+            lease_ended_triggered = False
+
+            async def on_swap_needed(health: dict) -> Any:
+                nonlocal lease_ended_triggered
                 slog.event("unhealthy", reason=_session_log.sample(
                     str(health.get("reason") or "unhealthy")), live_swap=live_swap)
                 if not live_swap:
-                    # The child's credential is fixed in its env; a swap would
-                    # re-point the lease while it keeps spending the old
-                    # account. Stay put — the pool already knows the state.
-                    if verbose:
+                    reason_s = (health.get("reason") or "unhealthy")[:80]
+                    if health.get("lease_gone") and not swap_enabled:
+                        if not lease_ended_triggered:
+                            lease_ended_triggered = True
+                            slog.event("lease_ended", reason=_session_log.sample(reason_s))
+                            click.echo(
+                                f"[sp-{provider.name}] lease ended on the pool ({reason_s}); "
+                                "mid-session swap is disabled (--no-swap / SUB_POOL_NO_SWAP) — "
+                                "stopping session.",
+                                err=True,
+                            )
+                            current_task = asyncio.current_task()
+                            for t in maintenance:
+                                if t is not current_task:
+                                    t.cancel()
+                            if proc.returncode is None:
+                                _forward(proc, signal.SIGTERM)
+                        return HealthWatcher.STOP
+                    if not swap_enabled and provider_can_swap:
+                        lease_id = current["lease"]["lease_id"]
+                        if lease_id not in swap_disabled_notified:
+                            swap_disabled_notified.add(lease_id)
+                            click.echo(
+                                f"[sp-{provider.name}] account became unhealthy ({reason_s}); "
+                                "mid-session swap is disabled (--no-swap / SUB_POOL_NO_SWAP) — "
+                                f"restart sp-{provider.name} for a fresh account.",
+                                err=True,
+                            )
+                        if verbose:
+                            log.info("swap skipped: disabled by --no-swap / SUB_POOL_NO_SWAP (%s)",
+                                     reason_s)
+                    elif verbose:
                         log.info("swap skipped: %s can't switch credentials "
-                                 "mid-session (%s)", provider.name,
-                                 (health.get("reason") or "unhealthy")[:80])
-                    return
+                                 "mid-session (%s)", provider.name, reason_s)
+                    return False
                 # Read the from-account BEFORE swap_credentials runs —
                 # the call mutates `current["lease"]` in place (that's
                 # what closes the refresh/swap race; see _swap.py).
@@ -1175,10 +1249,10 @@ async def run_session(
                         if verbose:
                             log.info("swap skipped: already moved off %s",
                                      seen_lease_id)
-                        return
-                    await _do_swap(health)
+                        return True
+                    return await _do_swap(health)
 
-            async def _do_swap(health: dict, model: str | None = None) -> None:
+            async def _do_swap(health: dict, model: str | None = None) -> bool:
                 old_account = current["lease"].get("account")
                 try:
                     new = await swap_credentials(
@@ -1200,10 +1274,12 @@ async def run_session(
                         )
                     slog.event("swap", result="ok", from_account=old_account,
                                reason=_session_log.sample(health.get("reason") or "unhealthy"))
+                    return True
                 except NoSwapAvailable as e:
                     if verbose:
                         log.info("swap deferred: %s", e)
                     slog.event("swap", result="deferred", message=_session_log.sample(str(e)))
+                    return False
 
             # The proxy was started before the child (it needs a port to hand
             # it), so a request can reach it before these swap helpers exist.
@@ -1294,8 +1370,8 @@ async def run_session(
                         current["lease"]["lease_id"], code, message,
                     )
 
-                async def _auth_swap(reason: str) -> None:
-                    await on_swap_needed({"reason": reason})
+                async def _auth_swap(reason: str) -> bool:
+                    return await on_swap_needed({"reason": reason})
 
                 recovery = _auth_watch.AuthRecovery(
                     refresh=_refresh_now,
