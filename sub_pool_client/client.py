@@ -863,8 +863,12 @@ class PooledClient(ClaudeSDKClient):
         for 401s, and the scheduled poll sleeps until OUR token's expiry."""
         if self._dir is None or self._lease_id is None:
             return
-        if isinstance(health.get("egress"), dict):
-            await self._update_egress_info(health["egress"])
+        if "egress" in health:
+            if isinstance(health["egress"], dict):
+                await self._update_egress_info(health["egress"])
+            elif health["egress"] is None and self._egress_proxy is not None:
+                self._egress_info = None
+                self._egress_proxy.set_passthrough(True)
         ours = {"lease_id": self._lease_id,
                 "token_expires_at": self._token_expires_at}
         if not token_is_stale(ours, health):

@@ -1493,8 +1493,12 @@ async def run_session(
                     return ok
 
                 async def on_healthy(health: dict) -> None:
-                    if health.get("egress") is not None:
-                        _on_egress_update(health["egress"])
+                    if "egress" in health:
+                        if health["egress"] is None:
+                            if egress_proxy is not None:
+                                egress_proxy.set_passthrough(True)
+                        else:
+                            _on_egress_update(health["egress"])
                     if token_is_stale(current["lease"], health):
                         slog.event("token_rotated_by_pool")
                         if verbose:
