@@ -1071,6 +1071,10 @@ async def run_session(
     # What the session consumed, for that final release only. Stays None when
     # it can't be worked out (see _usage), which sends no `usage` at all.
     usage: dict | None = None
+    # Pending replacement lease held across a cold-swap child restart; declared
+    # before `try:` so early returns (e.g. initial lease 503) never trip
+    # UnboundLocalError in the outer `finally:`.
+    pending_cold_lease_outer: dict | None = None
     try:
         try:
             lease = await pool.lease(
@@ -1110,7 +1114,6 @@ async def run_session(
         current_args = tuple(prompt_args)
         known_session_id = extract_cli_resume_session_id(current_args)
         cold_swaps_done = 0
-        pending_cold_lease_outer: dict | None = None
 
         async def _run_once(run_args: tuple[str, ...]) -> tuple[int, str | None, float]:
             nonlocal usage, pending_cold_lease_outer
