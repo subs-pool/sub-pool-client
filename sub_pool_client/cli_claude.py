@@ -97,8 +97,14 @@ def _doctor(*, network: bool = False) -> None:
         click.echo(f"{label}: {', '.join(found) or 'none'}")
 
     show("Environment overrides", dict(os.environ))
-    tz = os.environ.get("TZ", "").strip()
-    click.echo(f"TZ: {tz or 'system default'}")
+    from sub_pool_client._egress_proxy import detect_local_timezone, is_unsupported_region_timezone
+
+    tz_env = os.environ.get("TZ", "").strip()
+    detected_tz = detect_local_timezone(os.environ)
+    tz_display = tz_env or (f"{detected_tz} (system)" if detected_tz else "system default")
+    if is_unsupported_region_timezone(detected_tz):
+        tz_display += " [auto-synced to bound proxy TZ]"
+    click.echo(f"TZ: {tz_display}")
 
     settings_targets: list[tuple[str, Path, bool]] = [
         ("Personal settings", Path.home() / ".claude" / "settings.json", True),

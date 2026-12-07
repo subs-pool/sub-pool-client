@@ -40,11 +40,134 @@ DEFAULT_NO_PROXY_ENTRIES: tuple[str, ...] = (
 NO_EGRESS_ENV_VAR = "SUB_POOL_NO_EGRESS"
 HARBOR_ENV_VAR = "SUB_POOL_HARBOR"
 SYNC_TZ_ENV_VAR = "SUB_POOL_EGRESS_SYNC_TZ"
+SYNC_LOCALE_ENV_VAR = "SUB_POOL_EGRESS_SYNC_LOCALE"
 
 _HEADER_TIMEOUT_S = 10.0
 _CONNECT_TIMEOUT_S = 15.0
 _HEADER_MAX_BYTES = 16 * 1024
 _PIPE_CHUNK_BYTES = 65536
+
+# IANA timezone names belonging to Anthropic-unsupported regions (plus legacy
+# tzdata aliases). When a developer's host is set to one of these AND the
+# leased account has a bound static egress proxy with `egress.tz`, we
+# automatically sync the child process's `TZ` to the proxy's timezone so
+# Claude Code's environment matches its exit IP (can still be disabled with
+# `SUB_POOL_EGRESS_SYNC_TZ=0`).
+UNSUPPORTED_REGION_TIMEZONES: frozenset[str] = frozenset({
+    # China Mainland, Hong Kong, Macau
+    "asia/shanghai", "asia/chongqing", "asia/chungking", "asia/harbin",
+    "asia/kashgar", "asia/urumqi", "asia/hong_kong", "asia/macau", "asia/macao",
+    "prc", "hongkong",
+    # Russia & Belarus
+    "europe/moscow", "europe/kaliningrad", "europe/kirov", "europe/volgograd",
+    "europe/astrakhan", "europe/saratov", "europe/ulyanovsk", "europe/samara",
+    "asia/yekaterinburg", "asia/omsk", "asia/novosibirsk", "asia/barnaul",
+    "asia/tomsk", "asia/novokuznetsk", "asia/krasnoyarsk", "asia/irkutsk",
+    "asia/chita", "asia/yakutsk", "asia/khandyga", "asia/vladivostok",
+    "asia/ust-nera", "asia/magadan", "asia/sakhalin", "asia/srednekolymsk",
+    "asia/kamchatka", "asia/anadyr", "w-su", "europe/minsk",
+    # Iran, North Korea, Syria, Cuba, Afghanistan
+    "asia/tehran", "iran", "asia/pyongyang", "asia/damascus",
+    "america/havana", "cuba", "asia/kabul",
+})
+
+# Locale prefixes belonging to Anthropic-unsupported regions. When a developer's
+# host uses one of these AND the leased account has a bound egress proxy, we
+# normalize LANG/LC_ALL/LANGUAGE to en_US.UTF-8 for the child process so the
+# runtime locale does not contradict the proxy's exit country.
+UNSUPPORTED_REGION_LOCALES: frozenset[str] = frozenset({
+    "zh_cn", "zh_hk", "zh_mo",
+    "ru_ru", "be_by",
+    "fa_ir", "ko_kp", "ar_sy", "es_cu", "ps_af", "fa_af",
+})
+
+
+def is_running_in_container() -> bool:
+    """True inside Docker / Podman / Kubernetes containers (even when
+    SUB_POOL_HARBOR is not explicitly exported)."""
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return True
+    try:
+        with open("/proc/1/cgroup", encoding="utf-8", errors="replace") as f:
+            cg = f.read()
+        if re.search(r"docker|kubepods|containerd|lxc|libpod", cg):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def is_unsupported_region_locale(raw: str) -> bool:
+    """True when a POSIX locale string (e.g. `zh_CN.UTF-8`, `zh_CN:zh`) names
+    an Anthropic-unsupported region."""
+    s = (raw or "").strip()
+    if not s:
+        return False
+    for part in s.split(":"):
+        token = part.split(".", 1)[0].split("@", 1)[0].strip().replace("-", "_").lower()
+        if token in UNSUPPORTED_REGION_LOCALES:
+            return True
+    return False
+
+
+def should_sync_locale(env: Mapping[str, str] | None = None) -> bool:
+    """True when the child's locale should be normalized to `en_US.UTF-8`:
+    - Explicit `SUB_POOL_EGRESS_SYNC_LOCALE=0/false/no/off` always opts out.
+    - Explicit `SUB_POOL_EGRESS_SYNC_LOCALE=1/true/yes/on` always opts in.
+    - Hosts whose `LANG`, `LC_ALL`, or `LANGUAGE` is in an unsupported-region
+      locale (e.g. `zh_CN.UTF-8`, `ru_RU.UTF-8`) default to on.
+    """
+    src = os.environ if env is None else env
+    explicit = (src.get(SYNC_LOCALE_ENV_VAR) or "").strip().lower()
+    if explicit in ("0", "false", "no", "off"):
+        return False
+    if explicit in ("1", "true", "yes", "on"):
+        return True
+    return any(
+        is_unsupported_region_locale(src.get(k) or "")
+        for k in ("LC_ALL", "LANG", "LANGUAGE")
+    )
+
+
+def detect_local_timezone(env: Mapping[str, str] | None = None) -> str:
+    """Best-effort IANA timezone name for the current host/process."""
+    src = os.environ if env is None else env
+    raw_tz = (src.get("TZ") or "").strip()
+    if raw_tz:
+        cleaned = raw_tz.lstrip(":").strip()
+        if cleaned:
+            return cleaned
+    # macOS (/var/db/timezone/.../zoneinfo/<Area/Loc>) and Linux (/usr/share/zoneinfo/<Area/Loc>)
+    try:
+        resolved = os.path.realpath("/etc/localtime")
+        marker = "zoneinfo/"
+        idx = resolved.find(marker)
+        if idx >= 0:
+            zone = resolved[idx + len(marker):].strip("/")
+            if zone and zone not in ("posixrules", "Factory"):
+                return zone
+    except OSError:
+        pass
+    # Debian / Ubuntu containers where /etc/localtime is copied rather than symlinked
+    try:
+        with open("/etc/timezone", encoding="utf-8") as f:
+            zone = f.read().strip()
+            if zone:
+                return zone
+    except OSError:
+        pass
+    return ""
+
+
+def is_unsupported_region_timezone(tz: str) -> bool:
+    norm = (tz or "").strip().lstrip(":").strip().lower()
+    if not norm:
+        return False
+    # Handle explicit tzdata prefixes like "posix/Asia/Shanghai" or "right/Asia/Shanghai"
+    for prefix in ("posix/", "right/"):
+        if norm.startswith(prefix):
+            norm = norm[len(prefix):]
+    return norm in UNSUPPORTED_REGION_TIMEZONES
 
 
 def egress_disabled_by_env(env: Mapping[str, str] | None = None) -> bool:
@@ -54,8 +177,13 @@ def egress_disabled_by_env(env: Mapping[str, str] | None = None) -> bool:
 
 
 def should_sync_tz(env: Mapping[str, str] | None = None) -> bool:
-    """True in Harbor sandboxes (`SUB_POOL_HARBOR=1`) or when explicitly opted
-    in via `SUB_POOL_EGRESS_SYNC_TZ=1` (and not opted out via `=0`)."""
+    """True when the child's `TZ` should match the bound proxy's `egress.tz`:
+    - Explicit `SUB_POOL_EGRESS_SYNC_TZ=0/false/no/off` always opts out.
+    - Explicit `SUB_POOL_EGRESS_SYNC_TZ=1/true/yes/on` always opts in.
+    - Harbor sandboxes (`SUB_POOL_HARBOR=1`) default to on.
+    - Hosts whose local timezone is in an unsupported region (e.g.
+      `Asia/Shanghai`, `Asia/Hong_Kong`, `Europe/Moscow`) default to on.
+    """
     src = os.environ if env is None else env
     explicit = (src.get(SYNC_TZ_ENV_VAR) or "").strip().lower()
     if explicit in ("0", "false", "no", "off"):
@@ -63,7 +191,11 @@ def should_sync_tz(env: Mapping[str, str] | None = None) -> bool:
     if explicit in ("1", "true", "yes", "on"):
         return True
     harbor = (src.get(HARBOR_ENV_VAR) or "").strip().lower()
-    return harbor not in ("", "0", "false", "no", "off")
+    if harbor not in ("", "0", "false", "no", "off"):
+        return True
+    if is_running_in_container():
+        return True
+    return is_unsupported_region_timezone(detect_local_timezone(src))
 
 
 def strip_egress_from_no_proxy(
@@ -423,6 +555,7 @@ class LocalEgressProxy:
         existing_env: Mapping[str, str],
         *,
         sync_tz: bool = False,
+        sync_locale: bool = False,
     ) -> dict[str, str]:
         if not self._port:
             raise RuntimeError("LocalEgressProxy.start() must be called before env_overrides()")
@@ -440,6 +573,12 @@ class LocalEgressProxy:
         }
         if sync_tz and self._tz:
             out["TZ"] = self._tz
+        if sync_locale:
+            out["LANG"] = "en_US.UTF-8"
+            if existing_env.get("LC_ALL"):
+                out["LC_ALL"] = "en_US.UTF-8"
+            if existing_env.get("LANGUAGE"):
+                out["LANGUAGE"] = "en_US:en"
         return out
 
     async def start(self) -> str:

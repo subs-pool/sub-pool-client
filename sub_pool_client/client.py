@@ -975,6 +975,7 @@ class PooledClient(ClaudeSDKClient):
             overrides = self._egress_proxy.env_overrides(
                 {**os.environ, **target_env},
                 sync_tz=_egress_proxy.should_sync_tz(os.environ),
+                sync_locale=_egress_proxy.should_sync_locale(os.environ),
             )
             target_env.update(overrides)
 

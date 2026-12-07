@@ -99,6 +99,7 @@ def pool_env(extra_env: dict[str, str] | None, key_name: str | None) -> dict[str
 CLAUDE_WRAPPER = r"""#!/bin/sh
 set -eu
 
+export SUB_POOL_HARBOR="${SUB_POOL_HARBOR:-1}"
 direct="$HOME/.local/bin/claude-harbor-direct"
 sp_claude="/opt/subpool-client-venv/bin/sp-claude"
 harbor_sessions="${CLAUDE_CONFIG_DIR:-/logs/agent/sessions}"

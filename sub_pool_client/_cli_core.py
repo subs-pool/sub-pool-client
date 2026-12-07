@@ -1227,7 +1227,9 @@ async def run_session(
                     )
                     await egress_proxy.start()
                     env.update(egress_proxy.env_overrides(
-                        env, sync_tz=_egress_proxy.should_sync_tz(os.environ),
+                        env,
+                        sync_tz=_egress_proxy.should_sync_tz(os.environ),
+                        sync_locale=_egress_proxy.should_sync_locale(os.environ),
                     ))
                     if verbose:
                         log.info(
