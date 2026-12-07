@@ -42,6 +42,9 @@ import click
 
 from sub_pool_client._cli_core import (
     run_add_key,
+    run_keys_menu,
+    run_remove_key,
+    run_set_default_key,
     run_session,
     run_setup,
     run_status,
@@ -64,8 +67,14 @@ from sub_pool_client._cli_provider import ANTIGRAVITY
               help="Show each configured key's sub-pool and whether it can lease from here.")
 @click.option("--capacity", is_flag=True,
               help="Show how many leases the key's sub-pool can hold at once, and how many are in use.")
+@click.option("--keys", "manage_keys", is_flag=True,
+              help="Interactive API key manager (inspect, switch default, add, remove).")
 @click.option("--add-key", default=None, metavar="NAME",
               help="Save another API key under NAME (e.g. one per sub-pool).")
+@click.option("--set-default-key", "set_default_key", default=None, metavar="NAME",
+              help="Set saved key NAME (or 'default') as the default key for sp-antigravity.")
+@click.option("--remove-key", "remove_key", default=None, metavar="NAME",
+              help="Remove a saved named key from cli.toml.")
 @click.option("--allow-degraded", is_flag=True, envvar="SUB_POOL_ALLOW_DEGRADED",
               help="Also lease accounts marked degraded (upstream throttling). "
                    "Off by default: they answer slowly or stall.")
@@ -77,7 +86,7 @@ from sub_pool_client._cli_provider import ANTIGRAVITY
               help="Install agy from Google's release to ~/.local/bin if it isn't installed, then exit.")
 @click.option("--verbose", is_flag=True,
               help="Print lease / quota events to stderr.")
-def main(agy_args, setup, status, key_name, whoami, capacity, add_key, allow_degraded, account, agy_bin,
+def main(agy_args, setup, status, key_name, whoami, capacity, manage_keys, add_key, set_default_key, remove_key, allow_degraded, account, agy_bin,
          install_agy, verbose) -> None:
     if install_agy:
         from sub_pool_client import _agy_install
@@ -102,8 +111,14 @@ def main(agy_args, setup, status, key_name, whoami, capacity, add_key, allow_deg
         sys.exit(run_whoami(ANTIGRAVITY, key_name))
     if capacity:
         sys.exit(run_capacity(ANTIGRAVITY, key_name, allow_degraded))
+    if manage_keys:
+        sys.exit(run_keys_menu(ANTIGRAVITY))
     if add_key:
         sys.exit(run_add_key(ANTIGRAVITY, add_key))
+    if set_default_key:
+        sys.exit(run_set_default_key(ANTIGRAVITY, set_default_key))
+    if remove_key:
+        sys.exit(run_remove_key(ANTIGRAVITY, remove_key))
     code = asyncio.run(run_session(
         ANTIGRAVITY, agy_args, account, agy_bin, verbose, key_name, allow_degraded=allow_degraded,
     ))

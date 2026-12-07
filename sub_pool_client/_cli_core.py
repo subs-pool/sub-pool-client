@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import sys
@@ -92,23 +93,27 @@ class Config:
         [claude]
         bin = "claude"            # optional, defaults to PATH lookup
         default_account = ""      # optional, "" = strategy-picked
+        default_key = "dev"       # optional: overrides [pool].default_key for sp-claude
 
         [codex]
         bin = "codex"
         default_account = ""
+        default_key = "default"   # optional: overrides [pool].default_key for sp-codex
 
     Per-provider sections are optional; absent values fall back to
     the provider's `default_bin` and an empty default account.
 
     Which key a run uses: `--key NAME`, else $SUB_POOL_KEY_NAME, else a raw
-    $SUB_POOL_KEY, else `default_key`, else `api_key`. The name "default"
-    always means `[pool].api_key`. `key_name` records the choice.
+    $SUB_POOL_KEY, else `[<provider>].default_key`, else `[pool].default_key`,
+    else `api_key`. The name "default" always means `[pool].api_key`.
+    `key_name` records the choice.
     """
 
     def __init__(self, pool_url: str, api_key: str,
                  per_provider: dict[str, dict[str, str]] | None = None,
                  *, keys: dict[str, str] | None = None,
-                 default_key: str | None = None, key_name: str = DEFAULT_KEY):
+                 default_key: str | None = None, key_name: str = DEFAULT_KEY,
+                 extra_sections: dict[str, Any] | None = None):
         self.pool_url = pool_url.rstrip("/")
         self.api_key = api_key          # the key this run uses
         self._per_provider = per_provider or {}
@@ -116,6 +121,7 @@ class Config:
         self.default_key = default_key  # [pool].default_key
         self.key_name = key_name        # which one api_key is
         self._base_key = api_key        # [pool].api_key, for write()
+        self._extra_sections: dict[str, Any] = dict(extra_sections or {})
 
     def all_keys(self) -> dict[str, str]:
         """Every configured key by name, "default" being [pool].api_key."""
@@ -160,46 +166,30 @@ class Config:
         return existing
 
     @classmethod
-    def load(cls, key_name: str | None = None) -> "Config | None":
+    def load(
+        cls,
+        key_name: str | None = None,
+        *,
+        provider: str | None = None,
+        ignore_env_key: bool = False,
+    ) -> "Config | None":
         """Resolve pool_url + api_key from env vars first, falling back
         to `~/.sub-pool/cli.toml`. Per-provider sections (bin paths /
-        default accounts) come from the TOML only — env vars cover the
-        pool credentials, which is what CI / Docker / ephemeral runs
-        actually need.
+        default accounts / per-provider default_key) come from the TOML only —
+        env vars cover the pool credentials, which is what CI / Docker /
+        ephemeral runs actually need.
 
         Returns None only when neither source supplies both pool_url
         AND api_key — that's the "go run --setup" signal in main().
         Raises KeyChoiceError for a key name that isn't configured.
         """
         env_url = (os.environ.get("SUB_POOL_URL") or "").strip()
-        env_key = (os.environ.get("SUB_POOL_KEY") or "").strip()
+        env_key = "" if ignore_env_key else (os.environ.get("SUB_POOL_KEY") or "").strip()
 
         data: dict = {}
         if CONFIG_PATH.exists():
             import tomllib
             data = tomllib.loads(CONFIG_PATH.read_text())
-
-        pool = data.get("pool") or {}
-        pool_url = env_url or (pool.get("url") or "")
-        base_key = str(pool.get("api_key") or "")
-        keys = {str(k): str(v) for k, v in (data.get("keys") or {}).items()
-                if isinstance(v, str) and v.strip()}
-        default_key = str(pool.get("default_key") or "") or None
-        named = {DEFAULT_KEY: base_key, **keys} if base_key else dict(keys)
-
-        chosen = key_name or (os.environ.get("SUB_POOL_KEY_NAME") or "").strip() or None
-        if chosen is not None:
-            if chosen not in named:
-                raise KeyChoiceError(chosen, sorted(named))
-            api_key, key_name = named[chosen], chosen
-        elif env_key:
-            api_key, key_name = env_key, "env"
-        elif default_key and default_key in named:
-            api_key, key_name = named[default_key], default_key
-        else:
-            api_key, key_name = base_key, DEFAULT_KEY
-        if not pool_url or not api_key:
-            return None
 
         per_provider: dict[str, dict[str, str]] = {}
         for name in _PROVIDER_SECTIONS:
@@ -209,13 +199,46 @@ class Config:
                     k: str(v) for k, v in section.items()
                     if isinstance(v, (str, int, float))
                 }
+
+        pool = data.get("pool") or {}
+        pool_url = env_url or (pool.get("url") or "")
+        base_key = str(pool.get("api_key") or "")
+        keys = {str(k): str(v) for k, v in (data.get("keys") or {}).items()
+                if isinstance(v, str) and v.strip()}
+        default_key = str(pool.get("default_key") or "") or None
+        provider_default_key = (
+            str((per_provider.get(provider) or {}).get("default_key") or "").strip() or None
+            if provider else None
+        )
+        named = {DEFAULT_KEY: base_key, **keys} if base_key else dict(keys)
+
+        env_key_name = "" if ignore_env_key else (os.environ.get("SUB_POOL_KEY_NAME") or "").strip()
+        chosen = key_name or env_key_name or None
+        if chosen is not None:
+            if chosen not in named:
+                raise KeyChoiceError(chosen, sorted(named))
+            api_key, key_name = named[chosen], chosen
+        elif env_key:
+            api_key, key_name = env_key, "env"
+        elif provider_default_key and provider_default_key in named:
+            api_key, key_name = named[provider_default_key], provider_default_key
+        elif default_key and default_key in named:
+            api_key, key_name = named[default_key], default_key
+        else:
+            api_key, key_name = base_key, DEFAULT_KEY
+        if not pool_url or not api_key:
+            return None
+
+        known = {"pool", "keys", *_PROVIDER_SECTIONS}
+        extra_sections = {k: v for k, v in data.items() if k not in known}
         cfg = cls(pool_url=pool_url, api_key=api_key, per_provider=per_provider,
-                  keys=keys, default_key=default_key, key_name=key_name)
+                  keys=keys, default_key=default_key, key_name=key_name,
+                  extra_sections=extra_sections)
         cfg._base_key = base_key or (api_key if key_name == "env" else "")
         return cfg
 
     def write(self) -> None:
-        SP_ROOT.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         body = (
             "[pool]\n"
             f"url = {_toml_str(self.pool_url)}\n"
@@ -226,7 +249,7 @@ class Config:
         if self.keys:
             body += "\n[keys]\n"
             for name, key in self.keys.items():
-                body += f"{name} = {_toml_str(key)}\n"
+                body += f"{_toml_key(name)} = {_toml_str(key)}\n"
         for name in _PROVIDER_SECTIONS:
             section = self._per_provider.get(name)
             if not section:
@@ -235,6 +258,8 @@ class Config:
             for key in ("bin", "default_account"):
                 if section.get(key) is not None:
                     body += f"{key} = {_toml_str(str(section[key]))}\n"
+            if section.get("default_key"):
+                body += f"default_key = {_toml_str(str(section['default_key']))}\n"
             if section.get("no_swap") is not None:
                 ns = str(section["no_swap"]).strip().lower() in ("1", "true", "yes", "on")
                 body += f"no_swap = {'true' if ns else 'false'}\n"
@@ -242,33 +267,89 @@ class Config:
                 sm = str(section["swap_mode"]).strip().lower()
                 if sm in VALID_SWAP_MODES:
                     body += f"swap_mode = {_toml_str(sm)}\n"
-        # Create at 0o600 atomically — never a readable window for the
-        # api_key — and fchmod after for the existing-file case.
-        fd = os.open(str(CONFIG_PATH),
-                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(body)
+        # Preserve unrecognized top-level sections such as `[sessions]`
+        # (sp-sessions exclude rules / include_automated) losslessly.
+        for sec_name, sec_val in self._extra_sections.items():
+            if isinstance(sec_val, dict):
+                body += _render_toml_table([sec_name], sec_val)
+        # Write atomically via a 0o600 sibling temp file + fsync + os.replace so
+        # a crash or full disk never truncates and loses saved API keys.
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".tmp-", suffix=f".{CONFIG_PATH.name}", dir=str(CONFIG_PATH.parent),
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(body)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, CONFIG_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 # Every sp-* CLI's section. Listing only claude and codex here meant [grok]
 # and [muse] were never read, and the next `--setup` rewrote the file without
 # them.
 _PROVIDER_SECTIONS = ("claude", "codex", "grok", "muse", "antigravity")
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _toml_key(k: str) -> str:
+    return k if _TOML_BARE_KEY_RE.match(k) else _toml_str(k)
 
 
 def _toml_str(s: str) -> str:
     """Render `s` as a TOML literal string (no escape interpretation).
-    Falls back to a basic string when `s` contains a literal `'`."""
-    if "'" not in s:
+    Falls back to a basic string when `s` contains a literal `'` or control chars."""
+    if "'" not in s and "\n" not in s and "\r" not in s:
         return f"'{s}'"
-    escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+    escaped = (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
     return f'"{escaped}"'
+
+
+def _toml_value(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, str):
+        return _toml_str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_value(item) for item in v) + "]"
+    if isinstance(v, dict):
+        items = ", ".join(f"{_toml_key(str(k))} = {_toml_value(val)}" for k, val in v.items())
+        return "{ " + items + " }"
+    return _toml_str(str(v))
+
+
+def _render_toml_table(path: list[str], table: dict[str, Any]) -> str:
+    header = ".".join(_toml_key(p) for p in path)
+    scalars = [(k, v) for k, v in table.items() if not isinstance(v, dict)]
+    subtables = [(k, v) for k, v in table.items() if isinstance(v, dict)]
+    out = ""
+    if scalars or not subtables:
+        out += f"\n[{header}]\n"
+        for k, v in scalars:
+            out += f"{_toml_key(str(k))} = {_toml_value(v)}\n"
+    for k, sub in subtables:
+        out += _render_toml_table([*path, str(k)], sub)
+    return out
 
 
 def run_setup(provider: CliProvider) -> int:
     click.echo(f"sub-pool CLI setup ({provider.name})\n")
-    existing = Config.load()
+    existing = Config.load(provider=provider.name, ignore_env_key=True)
     pool_default = existing.pool_url if existing else ""
     while True:
         pool_url = click.prompt(
@@ -292,23 +373,35 @@ def run_setup(provider: CliProvider) -> int:
         show_default=False,
     ).strip()
 
-    # Preserve other providers' sections — setup is per-provider.
-    per_provider = (dict(existing._per_provider) if existing else {})
-    per_provider[provider.name] = {
-        "bin": (existing.bin_for(provider) if existing else provider.default_bin),
-        "default_account": default_account,
-    }
+    # Preserve other providers' sections (and existing provider flags like
+    # default_key / swap_mode / no_swap) — setup is per-provider.
+    per_provider = (
+        {k: dict(v) for k, v in existing._per_provider.items()} if existing else {}
+    )
+    existing_sec = dict(per_provider.get(provider.name) or {})
+    existing_sec["bin"] = (existing.bin_for(provider) if existing else provider.default_bin)
+    existing_sec["default_account"] = default_account
+    per_provider[provider.name] = existing_sec
     cfg = Config(pool_url=pool_url, api_key=api_key, per_provider=per_provider,
                  keys=existing.keys if existing else None,
-                 default_key=existing.default_key if existing else None)
+                 default_key=existing.default_key if existing else None,
+                 extra_sections=existing._extra_sections if existing else None)
     cfg.write()
     click.echo(f"\nWrote {CONFIG_PATH}")
+    active_default = existing_sec.get("default_key") or (existing.default_key if existing else None)
+    if active_default and active_default != DEFAULT_KEY:
+        click.echo(
+            f"Note: sp-{provider.name} currently defaults to key {active_default!r} "
+            f"— run `sp-{provider.name} --set-default-key {DEFAULT_KEY}` to use this key by default."
+        )
     return 0
 
 
-def _load_or_report(provider: CliProvider, key_name: str | None) -> "Config | None":
+def _load_or_report(
+    provider: CliProvider, key_name: str | None, *, ignore_env_key: bool = False,
+) -> "Config | None":
     try:
-        cfg = Config.load(key_name)
+        cfg = Config.load(key_name, provider=provider.name, ignore_env_key=ignore_env_key)
     except KeyChoiceError as e:
         click.echo(f"[sp-{provider.name}] {e}", err=True)
         return None
@@ -325,7 +418,7 @@ def run_status(provider: CliProvider, key_name: str | None = None) -> int:
     click.echo(f"api_key       {cfg.api_key[:12]}…  (key: {cfg.key_name})")
     others = [n for n in cfg.all_keys() if n != cfg.key_name]
     if others:
-        click.echo(f"other keys    {', '.join(others)}  (pick one with --key NAME)")
+        click.echo(f"other keys    {', '.join(others)}  (pick with --key NAME, or --set-default-key NAME)")
     click.echo(f"provider      {provider.name}")
     click.echo(f"binary        {cfg.bin_for(provider)}")
     click.echo(f"default_acct  {cfg.default_account_for(provider) or '(strategy)'}")
@@ -336,11 +429,17 @@ def run_status(provider: CliProvider, key_name: str | None = None) -> int:
 def run_add_key(provider: CliProvider, name: str) -> int:
     """`sp-* --add-key NAME`: store another API key under NAME in cli.toml
     (prompted, hidden), e.g. one per sub-pool. Use it with `--key NAME`."""
-    if not _KEY_NAME_RE.match(name) or name == DEFAULT_KEY:
-        click.echo("key names are 1-32 letters, digits, '-' or '_' "
-                   f"(and not {DEFAULT_KEY!r})", err=True)
+    if name == DEFAULT_KEY:
+        click.echo(
+            f"{DEFAULT_KEY!r} is reserved for the main key in [pool].api_key — "
+            f"update it with `sp-{provider.name} --setup`, or pick another name (e.g. 'dev').",
+            err=True,
+        )
         return 2
-    cfg = _load_or_report(provider, None)
+    if not _KEY_NAME_RE.match(name):
+        click.echo("key names are 1-32 letters, digits, '-' or '_'", err=True)
+        return 2
+    cfg = _load_or_report(provider, None, ignore_env_key=True)
     if cfg is None:
         return 1
     key = click.prompt(f"API key for {name!r} (cp-...)", hide_input=True).strip()
@@ -348,10 +447,68 @@ def run_add_key(provider: CliProvider, name: str) -> int:
         click.echo("empty key", err=True)
         return 2
     cfg.keys[name] = key
-    if click.confirm(f"Use {name!r} by default?", default=False):
-        cfg.default_key = name
+    made_default = click.confirm(f"Use {name!r} by default for sp-{provider.name}?", default=False)
+    if made_default:
+        cfg._per_provider.setdefault(provider.name, {})["default_key"] = name
     cfg.write()
-    click.echo(f"Saved {name!r} in {CONFIG_PATH}. Use it with `sp-{provider.name} --key {name}`.")
+    if made_default:
+        click.echo(f"Saved {name!r} in {CONFIG_PATH} and set it as default for sp-{provider.name}.")
+    else:
+        click.echo(
+            f"Saved {name!r} in {CONFIG_PATH}. "
+            f"Use it with `sp-{provider.name} --key {name}`, or make it default with "
+            f"`sp-{provider.name} --set-default-key {name}`."
+        )
+    return 0
+
+
+def run_set_default_key(provider: CliProvider, name: str) -> int:
+    """`sp-* --set-default-key NAME`: persist NAME as this CLI's default key
+    in `[<provider>].default_key` inside cli.toml (without touching other
+    providers' defaults)."""
+    name = (name or "").strip()
+    cfg = _load_or_report(provider, None, ignore_env_key=True)
+    if cfg is None:
+        return 1
+    all_keys = cfg.all_keys()
+    if name not in all_keys:
+        click.echo(f"[sp-{provider.name}] {KeyChoiceError(name, sorted(all_keys))}", err=True)
+        return 2
+    cfg._per_provider.setdefault(provider.name, {})["default_key"] = name
+    cfg.write()
+    click.echo(f"Default key for sp-{provider.name} is now {name!r} (saved in {CONFIG_PATH}).")
+    if (os.environ.get("SUB_POOL_KEY_NAME") or "").strip() or (os.environ.get("SUB_POOL_KEY") or "").strip():
+        click.echo("Note: $SUB_POOL_KEY_NAME / $SUB_POOL_KEY in your environment overrides cli.toml.", err=True)
+    return 0
+
+
+def run_remove_key(provider: CliProvider, name: str) -> int:
+    """`sp-* --remove-key NAME`: remove a saved named key from `[keys]` in
+    cli.toml and clear any `default_key` pointers referencing it."""
+    name = (name or "").strip()
+    if name == DEFAULT_KEY:
+        click.echo(
+            f"cannot remove {DEFAULT_KEY!r} ([pool].api_key) — "
+            f"replace it with `sp-{provider.name} --setup` instead.",
+            err=True,
+        )
+        return 2
+    cfg = _load_or_report(provider, None, ignore_env_key=True)
+    if cfg is None:
+        return 1
+    if name not in cfg.keys:
+        saved = sorted(cfg.keys)
+        hint = f" (saved named keys: {', '.join(saved)})" if saved else " (no named keys saved)"
+        click.echo(f"[sp-{provider.name}] unknown key {name!r}{hint}", err=True)
+        return 2
+    del cfg.keys[name]
+    if cfg.default_key == name:
+        cfg.default_key = None
+    for sec in cfg._per_provider.values():
+        if sec.get("default_key") == name:
+            sec.pop("default_key", None)
+    cfg.write()
+    click.echo(f"Removed key {name!r} from {CONFIG_PATH}.")
     return 0
 
 
@@ -377,11 +534,13 @@ def _whoami_lines(name: str, chosen: bool, r: httpx.Response | None, err: str | 
     return lines
 
 
-async def _whoami(cfg: Config, kind: str, names: list[str]) -> list[str]:
+async def _whoami_entries(
+    cfg: Config, kind: str, names: list[str],
+) -> tuple[list[tuple[str, bool, httpx.Response | None, str | None]], dict | None]:
     keys = cfg.all_keys()
     if cfg.key_name not in keys:          # a raw $SUB_POOL_KEY
         keys = {cfg.key_name: cfg.api_key, **keys}
-    out: list[str] = []
+    entries: list[tuple[str, bool, httpx.Response | None, str | None]] = []
     info: dict | None = None
     async with httpx.AsyncClient(base_url=cfg.pool_url, headers=client_headers(kind),
                                  timeout=httpx.Timeout(15.0, connect=10.0)) as c:
@@ -389,11 +548,19 @@ async def _whoami(cfg: Config, kind: str, names: list[str]) -> list[str]:
             try:
                 r = await c.get("/credentials/whoami",
                                 headers={"Authorization": f"Bearer {keys[name]}"})
-                out += _whoami_lines(name, name == cfg.key_name, r, None)
+                entries.append((name, name == cfg.key_name, r, None))
                 if r.status_code == 200 and info is None:
                     info = r.json()
             except httpx.HTTPError as e:
-                out += _whoami_lines(name, name == cfg.key_name, None, f"pool unreachable: {e}")
+                entries.append((name, name == cfg.key_name, None, f"pool unreachable: {e}"))
+    return entries, info
+
+
+async def _whoami(cfg: Config, kind: str, names: list[str]) -> list[str]:
+    entries, info = await _whoami_entries(cfg, kind, names)
+    out: list[str] = []
+    for name, chosen, r, err in entries:
+        out += _whoami_lines(name, chosen, r, err)
     if info is not None:
         cl = info.get("client") or {}
         out.append(f"your IP {info.get('your_ip')}   client {cl.get('sent') or kind}"
@@ -412,7 +579,329 @@ def run_whoami(provider: CliProvider, key_name: str | None = None) -> int:
         [cfg.key_name, *cfg.all_keys()]))
     for line in asyncio.run(_whoami(cfg, f"sp-{provider.name}", names)):
         click.echo(line)
+    if not key_name and len(names) > 1:
+        click.echo(
+            f"tip: manage keys interactively with `sp-{provider.name} --keys`, "
+            f"or switch default with `sp-{provider.name} --set-default-key NAME`"
+        )
     return 0
+
+
+def _provider_defaults_summary(cfg: Config) -> str:
+    pairs = [
+        f"{p}={sec['default_key']}"
+        for p in _PROVIDER_SECTIONS
+        if (sec := cfg._per_provider.get(p)) and sec.get("default_key")
+    ]
+    return ", ".join(pairs)
+
+
+def _is_interactive_tty() -> bool:
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _read_menu_key() -> str:
+    """Read one keypress (including arrow escape sequences) in raw mode."""
+    return click.getchar()
+
+
+def _normalize_menu_key(raw: str) -> str:
+    """Map raw keypress bytes from click.getchar() to a logical action name."""
+    if raw in ("\x1b[A", "\x1bOA", "\xe0H", "\x00H", "k", "K"):
+        return "up"
+    if raw in ("\x1b[B", "\x1bOB", "\xe0P", "\x00P", "j", "J"):
+        return "down"
+    if raw in ("\r", "\n", " "):
+        return "select"
+    if raw in ("\x1b", "q", "Q", "\x03", "\x04"):
+        return "quit"
+    if raw in ("a", "A"):
+        return "add"
+    if raw in ("d", "D"):
+        return "delete"
+    if raw in ("r", "R"):
+        return "refresh"
+    if len(raw) == 1 and "1" <= raw <= "9":
+        return f"num:{raw}"
+    return "other"
+
+
+def _add_key_interactive(provider: CliProvider, cfg: Config) -> tuple[Config, str | None]:
+    try:
+        kname = click.prompt("Key name (e.g. dev, harbor, or 'default' to update main key)").strip()
+    except (click.Abort, EOFError):
+        click.echo("")
+        return cfg, None
+    if not kname:
+        return cfg, None
+    if kname != DEFAULT_KEY and not _KEY_NAME_RE.match(kname):
+        return cfg, "✗ key names are 1-32 letters, digits, '-' or '_'"
+    try:
+        secret = click.prompt(f"API key for {kname!r} (cp-...)", hide_input=True).strip()
+    except (click.Abort, EOFError):
+        click.echo("")
+        return cfg, None
+    if not secret:
+        return cfg, "✗ empty key — cancelled."
+    if kname == DEFAULT_KEY:
+        cfg._base_key = secret
+        if cfg.key_name == DEFAULT_KEY:
+            cfg.api_key = secret
+    else:
+        cfg.keys[kname] = secret
+    try:
+        if click.confirm(f"Use {kname!r} by default for sp-{provider.name}?", default=True):
+            cfg._per_provider.setdefault(provider.name, {})["default_key"] = kname
+    except (click.Abort, EOFError):
+        click.echo("")
+    cfg.write()
+    reloaded = Config.load(provider=provider.name, ignore_env_key=True) or cfg
+    return reloaded, f"✓ Saved {kname!r} in {CONFIG_PATH}."
+
+
+def _delete_key_confirmed(provider: CliProvider, cfg: Config, target: str) -> tuple[Config, str | None]:
+    if target == DEFAULT_KEY:
+        return cfg, "✗ 'default' is the main key and cannot be deleted (press 'a' to update it)."
+    try:
+        if not click.confirm(f"Remove key {target!r} from {CONFIG_PATH}?", default=False):
+            return cfg, None
+    except (click.Abort, EOFError):
+        click.echo("")
+        return cfg, None
+    cfg.keys.pop(target, None)
+    if cfg.default_key == target:
+        cfg.default_key = None
+    for sec in cfg._per_provider.values():
+        if sec.get("default_key") == target:
+            sec.pop("default_key", None)
+    cfg.write()
+    reloaded = Config.load(provider=provider.name, ignore_env_key=True) or cfg
+    return reloaded, f"✓ Removed key {target!r}."
+
+
+def _run_keys_tui(provider: CliProvider, cfg: Config, env_override: str) -> int:
+    """Arrow-key + single-letter interactive TUI (TTY only, zero external deps)."""
+    cursor = 0
+    notice: str | None = None
+    needs_fetch = True
+    names: list[str] = []
+    entries: list[tuple[str, bool, httpx.Response | None, str | None]] = []
+    info: dict | None = None
+    prev_lines = 0
+
+    def _render() -> None:
+        nonlocal prev_lines
+        if prev_lines:
+            sys.stdout.write(f"\x1b[{prev_lines}A\r\x1b[J")
+        lines: list[str] = [
+            click.style(f"sub-pool keys (sp-{provider.name} · {cfg.pool_url})", bold=True),
+        ]
+        summary = _provider_defaults_summary(cfg)
+        if summary:
+            lines.append(click.style(f"per-tool defaults: {summary}", dim=True))
+        if env_override:
+            lines.append(click.style(
+                "note: $SUB_POOL_KEY_NAME / $SUB_POOL_KEY in your shell overrides cli.toml.",
+                fg="yellow",
+            ))
+        lines.append("")
+        for idx, (name, _chosen_old, r, err) in enumerate(entries):
+            is_active = name == cfg.key_name
+            row_lines = _whoami_lines(name, is_active, r, err)
+            is_sel = idx == cursor
+            pointer = click.style("❯", fg="cyan", bold=True) if is_sel else " "
+            head = click.style(row_lines[0], bold=True) if is_sel else row_lines[0]
+            lines.append(f"  {pointer} {head}")
+            for extra in row_lines[1:]:
+                lines.append(f"    {click.style(extra, dim=True)}")
+        if info is not None:
+            cl = info.get("client") or {}
+            lines.append("")
+            lines.append(click.style(
+                f"your IP {info.get('your_ip')}   client {cl.get('sent') or f'sp-{provider.name}'}"
+                + (f"   minimum {cl['min_version']}" if cl.get("min_version") else ""),
+                dim=True,
+            ))
+        if notice:
+            lines.append(click.style(notice, fg="green" if notice.startswith("✓") else "yellow"))
+        lines.append(click.style(
+            "↑/↓ (or j/k) move · Enter set default · a add/update · d delete · r refresh · q/Esc quit",
+            dim=True,
+        ))
+        out = "\n".join(lines) + "\n"
+        sys.stdout.write(out)
+        sys.stdout.flush()
+        prev_lines = len(lines)
+
+    while True:
+        if needs_fetch:
+            names = list(dict.fromkeys([cfg.key_name, *cfg.all_keys()]))
+            entries, info = asyncio.run(_whoami_entries(cfg, f"sp-{provider.name}", names))
+            cursor = min(cursor, max(0, len(names) - 1))
+            needs_fetch = False
+        _render()
+        try:
+            raw = _read_menu_key()
+        except (KeyboardInterrupt, EOFError, click.Abort):
+            return 0
+        act = _normalize_menu_key(raw)
+        if act == "quit":
+            return 0
+        if act == "up" and names:
+            cursor = (cursor - 1) % len(names)
+            notice = None
+            continue
+        if act == "down" and names:
+            cursor = (cursor + 1) % len(names)
+            notice = None
+            continue
+        if act == "refresh":
+            cfg = Config.load(provider=provider.name, ignore_env_key=True) or cfg
+            notice = "✓ Refreshed."
+            needs_fetch = True
+            continue
+        if act == "select" and names:
+            target = names[cursor]
+            cfg._per_provider.setdefault(provider.name, {})["default_key"] = target
+            cfg.write()
+            cfg = Config.load(provider=provider.name, ignore_env_key=True) or cfg
+            notice = f"✓ Default key for sp-{provider.name} is now {target!r}."
+            continue
+        if act.startswith("num:"):
+            idx = int(act.split(":", 1)[1]) - 1
+            if 0 <= idx < len(names):
+                cursor = idx
+                target = names[cursor]
+                cfg._per_provider.setdefault(provider.name, {})["default_key"] = target
+                cfg.write()
+                cfg = Config.load(provider=provider.name, ignore_env_key=True) or cfg
+                notice = f"✓ Default key for sp-{provider.name} is now {target!r}."
+            continue
+        if act == "add":
+            click.echo("")
+            prev_lines = 0
+            cfg, notice = _add_key_interactive(provider, cfg)
+            needs_fetch = True
+            continue
+        if act == "delete" and names:
+            target = names[cursor]
+            if target == DEFAULT_KEY:
+                notice = "✗ 'default' is the main key and cannot be deleted (press 'a' to update it)."
+                continue
+            click.echo("")
+            prev_lines = 0
+            cfg, notice = _delete_key_confirmed(provider, cfg, target)
+            needs_fetch = True
+            continue
+
+
+def run_keys_menu(provider: CliProvider) -> int:
+    """`sp-* --keys`: interactive key manager — inspect all saved keys with
+    live sub-pool status, pick a default key for this CLI with arrow keys (or
+    numbered prompt when non-TTY), add/update keys, and delete stale keys."""
+    cfg = Config.load(provider=provider.name, ignore_env_key=True)
+    if cfg is None:
+        click.echo(f"No pool config found at {CONFIG_PATH}.")
+        try:
+            if click.confirm(f"Run `sp-{provider.name} --setup` now?", default=True):
+                rc = run_setup(provider)
+                if rc != 0:
+                    return rc
+                cfg = Config.load(provider=provider.name, ignore_env_key=True)
+        except (click.Abort, EOFError):
+            return 0
+        if cfg is None:
+            return 1
+
+    env_override = (
+        (os.environ.get("SUB_POOL_KEY_NAME") or "").strip()
+        or (os.environ.get("SUB_POOL_KEY") or "").strip()
+    )
+
+    if _is_interactive_tty():
+        return _run_keys_tui(provider, cfg, env_override)
+
+    while True:
+        names = list(dict.fromkeys([cfg.key_name, *cfg.all_keys()]))
+        entries, info = asyncio.run(_whoami_entries(cfg, f"sp-{provider.name}", names))
+        click.echo(f"\nsub-pool keys (sp-{provider.name} · {cfg.pool_url})")
+        for idx, (name, chosen, r, err) in enumerate(entries, start=1):
+            lines = _whoami_lines(name, chosen, r, err)
+            click.echo(f"  [{idx}] {lines[0]}")
+            for extra in lines[1:]:
+                click.echo(f"      {extra}")
+        if info is not None:
+            cl = info.get("client") or {}
+            click.echo(
+                f"  your IP {info.get('your_ip')}   client {cl.get('sent') or f'sp-{provider.name}'}"
+                + (f"   minimum {cl['min_version']}" if cl.get("min_version") else "")
+            )
+        summary = _provider_defaults_summary(cfg)
+        if summary:
+            click.echo(f"  per-tool defaults: {summary}")
+        if env_override:
+            click.echo("  note: $SUB_POOL_KEY_NAME / $SUB_POOL_KEY in your shell overrides cli.toml.")
+
+        click.echo(
+            f"\nActions: [1-{len(names)}] set default for sp-{provider.name}  "
+            "[a] add/update  [d] delete  [r] refresh  [q] quit"
+        )
+        try:
+            raw = click.prompt("Choice", default="q", show_default=True).strip()
+        except (click.Abort, EOFError):
+            click.echo("")
+            return 0
+
+        low = raw.lower()
+        if low in ("q", "quit", "exit", ""):
+            return 0
+        if low in ("r", "refresh"):
+            cfg = Config.load(provider=provider.name, ignore_env_key=True) or cfg
+            continue
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(names):
+                target = names[idx - 1]
+                cfg._per_provider.setdefault(provider.name, {})["default_key"] = target
+                cfg.write()
+                cfg = Config.load(provider=provider.name, ignore_env_key=True) or cfg
+                click.echo(f"✓ Default key for sp-{provider.name} is now {target!r}.")
+            else:
+                click.echo(f"Enter a number between 1 and {len(names)}.", err=True)
+            continue
+        if low in ("a", "add"):
+            cfg, msg = _add_key_interactive(provider, cfg)
+            if msg:
+                click.echo(msg, err=msg.startswith("✗"))
+            continue
+        if low in ("d", "del", "delete", "rm"):
+            removable = [n for n in names if n != DEFAULT_KEY]
+            if not removable:
+                click.echo("No named keys to delete ('default' is the main key and cannot be removed).")
+                continue
+            try:
+                pick = click.prompt(f"Delete which key? (number or name: {', '.join(removable)})").strip()
+            except (click.Abort, EOFError):
+                click.echo("")
+                continue
+            target = None
+            if pick.isdigit():
+                i = int(pick)
+                if 1 <= i <= len(names):
+                    target = names[i - 1]
+            elif pick in names:
+                target = pick
+            if target is None:
+                click.echo(f"Unknown key {pick!r}.", err=True)
+                continue
+            cfg, msg = _delete_key_confirmed(provider, cfg, target)
+            if msg:
+                click.echo(msg, err=msg.startswith("✗"))
+            continue
+        click.echo(f"Unknown choice {raw!r} — enter 1-{len(names)}, a, d, r, or q.", err=True)
 
 
 def capacity_lines(d: dict) -> list[str]:

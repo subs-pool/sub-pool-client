@@ -853,6 +853,9 @@ CODEX = CliProvider(
     write_credentials=_write_codex_auth,
     usage=_usage.CodexCliUsage,
     scripted_args=_exec_subcommand,
+    # Newer codex builds store Unix domain sockets under $CODEX_HOME/app-server-daemon
+    # and refuse to start if that path is a symlink. Keep it strictly per-session.
+    private_entries=("app-server-daemon",),
 )
 
 
