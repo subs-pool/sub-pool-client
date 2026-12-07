@@ -27,7 +27,7 @@ import httpx
 
 from sub_pool_client._client_id import client_headers
 from sub_pool_client import (
-    _api_proxy, _auth_watch, _cred_guard, _mitm_proxy, _session_log, _sessions, _usage,
+    _api_proxy, _auth_watch, _cred_guard, _egress_proxy, _mitm_proxy, _session_log, _sessions, _usage,
 )
 from sub_pool_client._client_id import client_version
 from sub_pool_client._cli_provider import ACCOUNT_VERIFICATION_CODE, CliProvider, is_interactive
@@ -1206,6 +1206,34 @@ async def run_session(
                     if verbose:
                         log.info("https proxy on %s%s", proxy_url,
                                  " (via your proxy)" if upstream else "")
+                # Per-session loopback split-routing egress proxy (when the
+                # leased account has a static egress proxy bound and the
+                # standalone gateway is active). Routes only Anthropic domains
+                # through the gateway (strict fail-closed) and leaves all
+                # developer traffic (git/npm/pip/localhost) untouched.
+                egress_proxy: "_egress_proxy.LocalEgressProxy | None" = None
+                if (
+                    provider.name == "claude"
+                    and proxy is None
+                    and mitm is None
+                    and not _egress_proxy.egress_disabled_by_env(os.environ)
+                    and _egress_proxy.is_valid_egress_payload(lease.get("egress"))
+                ):
+                    egress_proxy = _egress_proxy.LocalEgressProxy(
+                        lease["egress"], ambient_env=os.environ,
+                    )
+                    await egress_proxy.start()
+                    env.update(egress_proxy.env_overrides(
+                        env, sync_tz=_egress_proxy.should_sync_tz(os.environ),
+                    ))
+                    if verbose:
+                        log.info(
+                            "egress split-proxy on 127.0.0.1:%d → %s (region=%s)",
+                            egress_proxy.port,
+                            lease["egress"].get("gateway_url"),
+                            egress_proxy.region or "-",
+                        )
+
                 # Swap policy:
                 #   - "cold" (Claude default): cleanly terminate child, clone
                 #     transcript under a fresh UUID sessionId, and restart a
@@ -1237,6 +1265,8 @@ async def run_session(
                         await proxy.aclose()
                     if mitm is not None:
                         await mitm.aclose()
+                    if egress_proxy is not None:
+                        await egress_proxy.aclose()
                     raise
                 meter = _start_usage(provider, run_args, session_dir=session_dir,
                                      pid=proc.pid, started_at=started_at)
@@ -1368,6 +1398,8 @@ async def run_session(
                             account=chosen_account,
                             required_model=model or required_model,
                         )
+                        if egress_proxy is not None and _egress_proxy.is_valid_egress_payload(new.get("egress")):
+                            egress_proxy.update_egress(new["egress"])
                         refresh_wake.set()
                         if verbose:
                             log.info(
@@ -1386,15 +1418,23 @@ async def run_session(
 
                 swap_ready.set()
 
+                def _on_egress_update(egress_data: Any) -> None:
+                    if egress_proxy is not None and _egress_proxy.is_valid_egress_payload(egress_data):
+                        egress_proxy.update_egress(egress_data)
+
                 async def _refresh_now() -> bool:
                     ok = await _refresh_once(
                         pool, current, session_dir, provider, verbose,
                     )
                     if ok:
+                        if current["lease"].get("egress") is not None:
+                            _on_egress_update(current["lease"].get("egress"))
                         refresh_wake.set()
                     return ok
 
                 async def on_healthy(health: dict) -> None:
+                    if health.get("egress") is not None:
+                        _on_egress_update(health["egress"])
                     if token_is_stale(current["lease"], health):
                         slog.event("token_rotated_by_pool")
                         if verbose:
@@ -1405,7 +1445,7 @@ async def run_session(
                 refresher = asyncio.create_task(
                     _token_refresh_loop(
                         pool, current, session_dir, provider, verbose,
-                        wake=refresh_wake,
+                        wake=refresh_wake, on_egress=_on_egress_update,
                     ),
                     name=f"sp-{provider.name}-refresh",
                 )
@@ -1671,6 +1711,9 @@ async def run_session(
                     if mitm is not None:
                         with suppress(Exception):
                             await mitm.aclose()
+                    if egress_proxy is not None:
+                        with suppress(Exception):
+                            await egress_proxy.aclose()
             finally:
                 preserved: Path | None = None
                 with suppress(Exception):
@@ -1837,6 +1880,7 @@ async def _token_refresh_loop(
     *, wake: "asyncio.Event | None" = None,
     slack_s: float | None = None, min_sleep_s: float = 60.0,
     fallback_s: float = 50 * 60,
+    on_egress: Callable[[Any], None] | None = None,
 ) -> None:
     """Rotate access_token via the pool BEFORE it expires.
 
@@ -1889,7 +1933,9 @@ async def _token_refresh_loop(
             # refreshing, since the swap installed fresh credentials.
             wake.clear()
             continue
-        await _refresh_once(pool, current, session_dir, provider, verbose)
+        ok = await _refresh_once(pool, current, session_dir, provider, verbose)
+        if ok and on_egress is not None and current["lease"].get("egress") is not None:
+            on_egress(current["lease"].get("egress"))
 
 
 def _describe_http_error(e: httpx.HTTPStatusError, action: str) -> str:

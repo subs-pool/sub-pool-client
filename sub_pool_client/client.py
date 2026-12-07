@@ -57,7 +57,7 @@ from claude_agent_sdk import (  # type: ignore
 )
 
 from sub_pool_client._client_id import client_headers
-from sub_pool_client import _usage
+from sub_pool_client import _egress_proxy, _usage
 from sub_pool_client._health_watcher import HealthWatcher, STOP_WATCHING
 from sub_pool_client._shared import (
     DEFAULT_COLD_CONTINUE_PROMPT,
@@ -202,6 +202,8 @@ class PooledClient(ClaudeSDKClient):
         self._cold_swap_trigger = asyncio.Event()
         self._cold_swaps_done = 0
         self._carried_usage: dict | None = None
+        self._egress_info: dict | None = None
+        self._egress_proxy: _egress_proxy.LocalEgressProxy | None = None
         # Set by a health swap to interrupt the poll loop's (possibly
         # multi-hour) sleep so it reschedules against the NEW account's token
         # expiry — otherwise a swap to a shorter-lived token could expire
@@ -219,6 +221,7 @@ class PooledClient(ClaudeSDKClient):
         self._cold_swap_trigger.clear()
         self._cold_swaps_done = 0
         self._carried_usage = None
+        self._egress_info = None
         self._last_session_id = getattr(self._base_options, "resume", None)
         key = dir_key(
             pool_url=self._pool_url,
@@ -268,13 +271,21 @@ class PooledClient(ClaudeSDKClient):
                 self._base_options.env.pop(k, None)
 
         try:
-            ClaudeSDKClient.__init__(self, options=self._base_options)
+            await self._sync_egress_proxy()
+            opts = copy.copy(self._base_options)
+            opts.env = dict(self._base_options.env or {})
+            self._apply_egress_env(opts.env)
+            ClaudeSDKClient.__init__(self, options=opts)
             self._sdk_inited = True
             await ClaudeSDKClient.__aenter__(self)
         except BaseException:
             # __aexit__ never runs for a failed __aenter__, so hand the lease
             # back here. No error is reported: a local failure isn't the
             # account's fault.
+            if self._egress_proxy is not None:
+                with contextlib.suppress(Exception):
+                    await self._egress_proxy.aclose()
+                self._egress_proxy = None
             await asyncio.shield(self._leave_lease(None))
             raise
 
@@ -312,8 +323,12 @@ class PooledClient(ClaudeSDKClient):
             except Exception:
                 log.exception("SDK __aexit__ failed")
 
-        await shielded_cleanup(self._leave_lease(exc),
-                               self._http.aclose() if self._owned_http else None)
+        await shielded_cleanup(
+            self._egress_proxy.aclose() if self._egress_proxy is not None else None,
+            self._leave_lease(exc),
+            self._http.aclose() if self._owned_http else None,
+        )
+        self._egress_proxy = None
 
     def _raise_if_lease_ended(self) -> None:
         if self._lease_ended_error is not None:
@@ -503,6 +518,7 @@ class PooledClient(ClaudeSDKClient):
                     self._lease_account = meta.account
                     self._lease_account_id = meta.account_id
                     self._token_expires_at = meta.token_expires_at
+                    self._egress_info = meta.egress if isinstance(meta.egress, dict) else None
                     # Always append (one entry per __aenter__, not per pid)
                     # so N `async with` in the same pid are refcounted by
                     # N removes on exit.
@@ -556,10 +572,12 @@ class PooledClient(ClaudeSDKClient):
                 self._token_expires_at = float(
                     bundle.get("expires_at") or lease.get("token_expires_at") or 0.0
                 )
+                self._egress_info = lease.get("egress") if isinstance(lease.get("egress"), dict) else None
                 meta.lease_id = self._lease_id
                 meta.account = self._lease_account
                 meta.account_id = self._lease_account_id
                 meta.token_expires_at = self._token_expires_at
+                meta.egress = self._egress_info
                 meta.holders = [my_pid]
                 meta.poll_leader = my_pid
                 # A new shared session: drop a crashed predecessor's tally.
@@ -640,6 +658,12 @@ class PooledClient(ClaudeSDKClient):
                         self._lease_account = meta.account
                         self._lease_account_id = meta.account_id
                         self._token_expires_at = meta.token_expires_at
+                        if isinstance(meta.egress, dict):
+                            self._egress_info = meta.egress
+                            if self._egress_proxy is not None:
+                                self._egress_proxy.update_egress(meta.egress)
+                        elif meta.egress is None:
+                            self._egress_info = None
                     # locked_meta already cleared dead-leader pids.
                     if meta.poll_leader is None and my_pid in (meta.holders or []):
                         meta.poll_leader = my_pid
@@ -744,6 +768,8 @@ class PooledClient(ClaudeSDKClient):
             return False
 
         self._token_expires_at = new_exp
+        if isinstance(new.get("egress"), dict):
+            await self._update_egress_info(new["egress"])
         log.debug(
             "rotated access_token for lease %s (exp=%s)",
             self._lease_id, new_exp,
@@ -837,6 +863,8 @@ class PooledClient(ClaudeSDKClient):
         for 401s, and the scheduled poll sleeps until OUR token's expiry."""
         if self._dir is None or self._lease_id is None:
             return
+        if isinstance(health.get("egress"), dict):
+            await self._update_egress_info(health["egress"])
         ours = {"lease_id": self._lease_id,
                 "token_expires_at": self._token_expires_at}
         if not token_is_stale(ours, health):
@@ -911,6 +939,46 @@ class PooledClient(ClaudeSDKClient):
         await self._swap_account(reason=reason, lease_gone=lease_gone)
         return None
 
+    async def _sync_egress_proxy(self) -> None:
+        """Start, update, or stop the local split-routing egress proxy to match
+        `self._egress_info`."""
+        if (
+            _egress_proxy.egress_disabled_by_env(os.environ)
+            or not _egress_proxy.is_valid_egress_payload(self._egress_info)
+        ):
+            if self._egress_proxy is not None:
+                with contextlib.suppress(Exception):
+                    await self._egress_proxy.aclose()
+                self._egress_proxy = None
+            return
+        assert self._egress_info is not None
+        if self._egress_proxy is not None:
+            self._egress_proxy.update_egress(self._egress_info)
+            return
+        proxy = _egress_proxy.LocalEgressProxy(self._egress_info, ambient_env=os.environ)
+        await proxy.start()
+        self._egress_proxy = proxy
+
+    def _apply_egress_env(self, target_env: dict[str, str]) -> None:
+        if self._egress_proxy is not None:
+            overrides = self._egress_proxy.env_overrides(
+                {**os.environ, **target_env},
+                sync_tz=_egress_proxy.should_sync_tz(os.environ),
+            )
+            target_env.update(overrides)
+
+    async def _update_egress_info(self, egress_data: dict) -> None:
+        if not _egress_proxy.is_valid_egress_payload(egress_data):
+            return
+        self._egress_info = egress_data
+        if self._egress_proxy is not None:
+            self._egress_proxy.update_egress(egress_data)
+        if self._dir is not None:
+            with contextlib.suppress(Exception):
+                async with locked_meta(self._dir) as meta:
+                    if meta.lease_id == self._lease_id:
+                        meta.egress = egress_data
+
     async def _restart_sdk_client(self, *, resume_session_id: str | None = None) -> None:
         """Close the current Claude subprocess (if running), clone its
         transcript under a fresh UUID `sessionId`, and start a clean subprocess
@@ -934,8 +1002,10 @@ class PooledClient(ClaudeSDKClient):
             if (sid and self._dir is not None) else None
         )
 
+        await self._sync_egress_proxy()
         opts = copy.copy(self._base_options)
         opts.env = dict(self._base_options.env or {})
+        self._apply_egress_env(opts.env)
         if new_sid is not None:
             opts.resume = new_sid
             if hasattr(opts, "fork_session"):
@@ -1046,6 +1116,7 @@ class PooledClient(ClaudeSDKClient):
                     self._lease_account = meta.account
                     self._lease_account_id = meta.account_id
                     self._token_expires_at = meta.token_expires_at
+                    self._egress_info = meta.egress if isinstance(meta.egress, dict) else None
                     self._poll_wake.set()
                     adopted_sibling = True
                 else:
@@ -1053,15 +1124,18 @@ class PooledClient(ClaudeSDKClient):
                                        if old_account_id is not None and new_account_id is not None
                                        else old_account != new_account)
                     self._write_lease_files(lease, bundle, account_changed=changed_account)
+                    new_egress = lease.get("egress") if isinstance(lease.get("egress"), dict) else None
                     meta.lease_id = new_lease_id
                     meta.account = new_account
                     meta.account_id = new_account_id
                     meta.token_expires_at = new_exp
+                    meta.egress = new_egress
                     self._lease_id = new_lease_id
                     self._lease_account = new_account
                     self._lease_account_id = new_account_id
                     self._lease_request_id = lease.get("request_id")
                     self._token_expires_at = new_exp
+                    self._egress_info = new_egress
                     self._poll_wake.set()
                     committed = True
         finally:
@@ -1076,6 +1150,8 @@ class PooledClient(ClaudeSDKClient):
         if adopted_sibling:
             if cold_restart and was_sdk_inited:
                 await self._restart_sdk_client()
+            elif self._egress_proxy is not None and isinstance(self._egress_info, dict):
+                self._egress_proxy.update_egress(self._egress_info)
             log.info("adopted sibling holder swap %s → %s (lease %s → %s)",
                      old_account, self._lease_account, old_lease_id, self._lease_id)
             return True
@@ -1083,6 +1159,8 @@ class PooledClient(ClaudeSDKClient):
         await asyncio.shield(self._delete_lease(old_lease_id, None))
         if cold_restart and was_sdk_inited:
             await self._restart_sdk_client()
+        elif self._egress_proxy is not None and isinstance(self._egress_info, dict):
+            self._egress_proxy.update_egress(self._egress_info)
         log.info("%s account %s → %s (lease %s → %s; reason: %s)",
                  "cold-swapped" if cold_restart else "health-swapped",
                  old_account, new_account, old_lease_id, new_lease_id, reason[:80])

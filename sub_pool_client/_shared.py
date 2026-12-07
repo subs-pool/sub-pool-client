@@ -565,10 +565,15 @@ class Meta:
     # Token usage (a `_usage` tally) of the holders that already left; the
     # last one out adds its own and reports the sum on the final release.
     usage: dict | None = None
+    # Active egress gateway routing block for this shared lease (if the bound
+    # account uses a static egress proxy). Persisted so late-joining holders
+    # start their local split-routing proxy with the current token.
+    egress: dict | None = None
 
     @classmethod
     def from_json(cls, d: dict) -> "Meta":
         usage = d.get("usage")
+        egress = d.get("egress")
         return cls(
             lease_id=d.get("lease_id"),
             holders=list(d.get("holders") or []),
@@ -578,10 +583,11 @@ class Meta:
             token_expires_at=float(d.get("token_expires_at") or 0.0),
             started_at=float(d.get("started_at") or 0.0),
             usage=usage if isinstance(usage, dict) else None,
+            egress=egress if isinstance(egress, dict) else None,
         )
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "lease_id": self.lease_id,
             "holders": self.holders or [],
             "poll_leader": self.poll_leader,
@@ -591,6 +597,9 @@ class Meta:
             "started_at": self.started_at,
             "usage": self.usage,
         }
+        if self.egress is not None:
+            out["egress"] = self.egress
+        return out
 
 
 def _pid_alive(pid: int) -> bool:
