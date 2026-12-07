@@ -273,16 +273,21 @@ def _claude_quota_exhausted(line: str) -> bool:
         if not isinstance(event, dict):
             return False
         etype = event.get("type")
-        if etype in ("user", "assistant"):
+        if etype in ("user", "assistant", "api_retry", "system", "progress"):
             return False
         if etype == "result" and event.get("is_error") is True:
             payload = event.get("result")
             if isinstance(payload, str):
                 low = _ANSI_RE.sub("", payload).lower().replace("’", "'")
+                if "overloaded" in low or "529" in low:
+                    return False
                 return any(m in low for m in _CLAUDE_QUOTA_MARKERS)
             return False
         if etype == "error" or event.get("error_status", event.get("status")) == 429:
-            if event.get("error_status", event.get("status")) == 429:
+            status = event.get("error_status", event.get("status"))
+            if status == 529:
+                return False
+            if status == 429:
                 return True
             detail = event.get("error")
             parts = []
@@ -293,14 +298,20 @@ def _claude_quota_exhausted(line: str) -> bool:
             if isinstance(event.get("message"), str):
                 parts.append(event["message"])
             low = _ANSI_RE.sub("", " ".join(parts)).lower().replace("’", "'")
+            if "overloaded" in low or "529" in low:
+                return False
             return any(m in low for m in _CLAUDE_QUOTA_MARKERS)
         return False
 
     low = text.lower().replace("’", "'")
     cleaned = low.lstrip(_PREFIX_NOISE)
+    if "overloaded" in low or "529" in low:
+        return False
     if cleaned.startswith(_CLAUDE_QUOTA_PREFIXES):
         return True
-    if cleaned.startswith(("api error", "error:")) and any(m in low for m in _CLAUDE_QUOTA_MARKERS):
+    if cleaned.startswith("api error") and any(
+        m in low for m in ("429", "rate_limit_error", "rate limit", "usage limit", "hit your limit")
+    ):
         return True
     return False
 

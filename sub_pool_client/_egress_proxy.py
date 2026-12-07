@@ -17,6 +17,7 @@ import hmac
 import ipaddress
 import logging
 import os
+import re
 import secrets
 import ssl
 from typing import Any, Mapping, Sequence
@@ -131,9 +132,14 @@ def host_in_no_proxy(host: str, no_proxy: str | None) -> bool:
     return False
 
 
+_DNS_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
 def host_matches_egress_domains(host: str, domains: Sequence[str]) -> bool:
     h = (host or "").strip().lower().rstrip(".")
-    if not h or any(ch.isspace() for ch in h):
+    if not h or len(h) > 253 or not _DNS_HOST_RE.match(h):
         return False
     try:
         ipaddress.ip_address(h.strip("[]"))
@@ -369,6 +375,7 @@ class LocalEgressProxy:
         self._domains = domains
         self._tz = tz
         self._region = region
+        self._passthrough = False
         self._server: asyncio.AbstractServer | None = None
         self._port: int = 0
         self._tasks: set[asyncio.Task] = set()
@@ -399,10 +406,17 @@ class LocalEgressProxy:
         self._gateway_url = gw
         self._token = tok
         self._domains = domains
+        self._passthrough = False
         if tz:
             self._tz = tz
         if region:
             self._region = region
+
+    def set_passthrough(self, enabled: bool) -> None:
+        """Switch to direct/ambient passthrough (used only when legacy hot-swap
+        moves from a proxied account onto an unbound account so the still-running
+        child does not keep failing with 407 on the released lease's token)."""
+        self._passthrough = bool(enabled)
 
     def env_overrides(
         self,
@@ -626,7 +640,7 @@ class LocalEgressProxy:
                     await _send_error(writer, 400, "Bad Request", "invalid CONNECT target")
                     return
                 target_host, target_port = parsed
-                if host_matches_egress_domains(target_host, self._domains):
+                if not self._passthrough and host_matches_egress_domains(target_host, self._domains):
                     # STRICT FAIL-CLOSED: never fall back to local direct egress.
                     try:
                         up_reader, up_writer = await self._open_gateway_tunnel(

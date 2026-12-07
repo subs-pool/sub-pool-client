@@ -1391,15 +1391,64 @@ async def run_session(
                         return await _do_swap(health)
 
                 async def _do_swap(health: dict, model: str | None = None) -> bool:
+                    nonlocal pending_cold_lease_outer
                     old_account = current["lease"].get("account")
+                    # Hot-swap crossing unbound -> proxied cannot inject
+                    # HTTPS_PROXY into an already-running child; escalate to a
+                    # clean cold-restart so the new account's traffic never
+                    # leaks out of the host's direct IP.
+                    if (
+                        provider.name == "claude"
+                        and egress_proxy is None
+                        and not _egress_proxy.egress_disabled_by_env(os.environ)
+                    ):
+                        new_lease = await _acquire_cold_replacement(
+                            pool, current["lease"], provider,
+                            account=chosen_account,
+                            required_model=model or required_model,
+                            lease_gone=bool(health.get("lease_gone")),
+                        )
+                        if new_lease is None:
+                            return False
+                        if _egress_proxy.is_valid_egress_payload(new_lease.get("egress")):
+                            pending_cold_lease_outer = new_lease
+                            click.echo(
+                                f"[sp-{provider.name}] switching account {old_account} → "
+                                f"{new_lease.get('account')} via clean restart (egress proxy required)…",
+                                err=True,
+                            )
+                            current_task = asyncio.current_task()
+                            for t in maintenance:
+                                if t is not current_task:
+                                    t.cancel()
+                            if proc.returncode is None:
+                                _forward(proc, signal.SIGTERM)
+                            return True
+                        # Unbound -> unbound: apply in place directly without leasing twice.
+                        old_lease_id = current["lease"]["lease_id"]
+                        writer = provider.write_new_account or provider.write_credentials
+                        writer(session_dir / provider.cred_filename, new_lease)
+                        current["lease"] = new_lease
+                        with suppress(Exception):
+                            await pool.release(old_lease_id)
+                        refresh_wake.set()
+                        slog.event("swap", result="ok", from_account=old_account,
+                                   reason=_session_log.sample(health.get("reason") or "unhealthy"))
+                        return True
                     try:
                         new = await swap_credentials(
                             pool, current, session_dir, provider,
                             account=chosen_account,
                             required_model=model or required_model,
                         )
-                        if egress_proxy is not None and _egress_proxy.is_valid_egress_payload(new.get("egress")):
-                            egress_proxy.update_egress(new["egress"])
+                        if egress_proxy is not None:
+                            if _egress_proxy.is_valid_egress_payload(new.get("egress")):
+                                egress_proxy.update_egress(new["egress"])
+                            else:
+                                # Hot-swap proxied -> unbound: switch local proxy
+                                # to passthrough so the child won't 407 after
+                                # the old lease is released.
+                                egress_proxy.set_passthrough(True)
                         refresh_wake.set()
                         if verbose:
                             log.info(
@@ -1715,6 +1764,18 @@ async def run_session(
                         with suppress(Exception):
                             await egress_proxy.aclose()
             finally:
+                # Inspect this process's private `session_dir` BEFORE merging
+                # into shared `home_dir` so concurrent `sp-claude` sessions in
+                # the same repository never pick up each other's transcript.
+                if (
+                    observed_sid is None
+                    and pending_cold_lease_outer is not None
+                    and provider.name == "claude"
+                ):
+                    with suppress(Exception):
+                        observed_sid = find_latest_claude_session_id(
+                            session_dir, since=started_at - 1.0, cwd=_cwd(),
+                        )
                 preserved: Path | None = None
                 with suppress(Exception):
                     preserved = commit_session_to_home(session_dir, home_dir, provider)

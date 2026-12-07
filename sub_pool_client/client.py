@@ -357,7 +357,7 @@ class PooledClient(ClaudeSDKClient):
         elif self._pending_cold_restart:
             self._pending_cold_restart = False
             async with self._swap_lock:
-                if self._sdk_inited:
+                if self._dir is not None and self._lease_id is not None:
                     await self._restart_sdk_client()
 
     async def query(self, *args: Any, **kwargs: Any) -> Any:
@@ -671,7 +671,7 @@ class PooledClient(ClaudeSDKClient):
                 if self._pending_cold_restart and not self._in_receive and not self._awaiting_response:
                     self._pending_cold_restart = False
                     async with self._swap_lock:
-                        if self._sdk_inited:
+                        if self._dir is not None and self._lease_id is not None:
                             await self._restart_sdk_client()
                 if promoted:
                     self._is_poll_leader = True
@@ -939,6 +939,17 @@ class PooledClient(ClaudeSDKClient):
         await self._swap_account(reason=reason, lease_gone=lease_gone)
         return None
 
+    def _egress_boundary_changed(self) -> bool:
+        """True when a hot swap crossed between a proxied account and an
+        unbound account — requires restarting the subprocess so HTTPS_PROXY
+        cannot leak the host IP or stay stuck on a revoked egress token."""
+        had_proxy = self._egress_proxy is not None
+        want_proxy = (
+            not _egress_proxy.egress_disabled_by_env(os.environ)
+            and _egress_proxy.is_valid_egress_payload(self._egress_info)
+        )
+        return had_proxy != want_proxy
+
     async def _sync_egress_proxy(self) -> None:
         """Start, update, or stop the local split-routing egress proxy to match
         `self._egress_info`."""
@@ -1148,7 +1159,8 @@ class PooledClient(ClaudeSDKClient):
                     self._pending_cold_restart = True
 
         if adopted_sibling:
-            if cold_restart and was_sdk_inited:
+            need_egress_restart = self._egress_boundary_changed()
+            if (cold_restart or need_egress_restart) and was_sdk_inited:
                 await self._restart_sdk_client()
             elif self._egress_proxy is not None and isinstance(self._egress_info, dict):
                 self._egress_proxy.update_egress(self._egress_info)
@@ -1157,7 +1169,8 @@ class PooledClient(ClaudeSDKClient):
             return True
 
         await asyncio.shield(self._delete_lease(old_lease_id, None))
-        if cold_restart and was_sdk_inited:
+        need_egress_restart = self._egress_boundary_changed()
+        if (cold_restart or need_egress_restart) and was_sdk_inited:
             await self._restart_sdk_client()
         elif self._egress_proxy is not None and isinstance(self._egress_info, dict):
             self._egress_proxy.update_egress(self._egress_info)

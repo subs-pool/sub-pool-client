@@ -161,12 +161,22 @@ def merge_claude_mcp(src: Path, home: Path) -> None:
     from sub_pool_client._cli_provider import CLAUDE
     from sub_pool_client._shared import claude_home_lock
 
+    import sys
+
     home.mkdir(parents=True, exist_ok=True)
     if CLAUDE.init_home is not None:
         CLAUDE.init_home(home)
     try:
-        theirs = json.loads(src.read_text()).get("mcpServers") or {}
-    except (OSError, ValueError, AttributeError):
+        raw_src = src.read_text()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        print(f"sub-pool: failed to read Harbor MCP config {src}: {e}", file=sys.stderr)
+        return
+    try:
+        theirs = json.loads(raw_src).get("mcpServers") or {}
+    except (ValueError, AttributeError) as e:
+        print(f"sub-pool: failed to parse Harbor MCP config {src}: {e}", file=sys.stderr)
         return
     if not isinstance(theirs, dict) or not theirs:
         return
@@ -175,9 +185,11 @@ def merge_claude_mcp(src: Path, home: Path) -> None:
         if dst.exists():
             try:
                 ours = json.loads(dst.read_text())
-            except (OSError, ValueError):
+            except (OSError, ValueError) as e:
+                print(f"sub-pool: failed to read pool MCP config {dst}: {e}", file=sys.stderr)
                 return
             if not isinstance(ours, dict):
+                print(f"sub-pool: pool MCP config {dst} is not a JSON object", file=sys.stderr)
                 return
         else:
             ours = {}

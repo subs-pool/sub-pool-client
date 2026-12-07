@@ -1106,7 +1106,7 @@ def sweep_stale_dirs(root: Path, max_age_s: float = STALE_DIR_AGE_S) -> None:
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
 _RATE_LIMIT_OR_AUTH_RE = re.compile(
     r"(?:rate[_ ]?limit|usage limit|hit your limit|quota|too many requests|\b429\b|"
-    r"authentication_error|oauth token has expired|invalid_grant|\b401\b|overloaded)",
+    r"authentication_error|oauth token has expired|invalid_grant|\b401\b)",
     re.IGNORECASE,
 )
 
@@ -1399,6 +1399,10 @@ _CLAUDE_VALUE_FLAGS = frozenset({
     "--json-schema", "--permission-prompt-tool", "--plugin-dir",
     "--debug-file", "--file", "--max-thinking-tokens",
 })
+_CLAUDE_VARIADIC_FLAGS = frozenset({
+    "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
+    "--add-dir", "--tools", "--betas",
+})
 _CLAUDE_BOOL_FLAGS = frozenset({
     "--verbose", "--debug", "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions", "--include-partial-messages",
@@ -1458,6 +1462,20 @@ def build_claude_cold_resume_args(
                 i += 2
             else:
                 i += 1
+            continue
+        # Preserve variadic flags (e.g. `--allowedTools Bash Read Write`) with
+        # all of their non-flag values up to the next flag.
+        if tok in _CLAUDE_VARIADIC_FLAGS:
+            kept.append(tok)
+            i += 1
+            vals: list[str] = []
+            while i < len(orig_args) and not orig_args[i].startswith("-"):
+                vals.append(orig_args[i])
+                i += 1
+            # If the variadic flag was at the very end of args without `-p`
+            # having consumed the prompt earlier, keep all values (in Claude
+            # CLI variadic flags consume until `--` or another flag).
+            kept.extend(vals)
             continue
         # Preserve known value-taking flags together with their argument.
         if tok in _CLAUDE_VALUE_FLAGS:
