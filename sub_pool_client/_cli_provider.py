@@ -256,6 +256,9 @@ _CLAUDE_QUOTA_MARKERS = (
 )
 
 
+_STATUS_529_RE = re.compile(r"\b529\b")
+
+
 def _claude_quota_exhausted(line: str) -> bool:
     """True when a Claude CLI output line signals upstream 429 / quota exhaustion.
 
@@ -279,7 +282,7 @@ def _claude_quota_exhausted(line: str) -> bool:
             payload = event.get("result")
             if isinstance(payload, str):
                 low = _ANSI_RE.sub("", payload).lower().replace("’", "'")
-                if "overloaded" in low or "529" in low:
+                if "overloaded" in low or _STATUS_529_RE.search(low):
                     return False
                 return any(m in low for m in _CLAUDE_QUOTA_MARKERS)
             return False
@@ -298,14 +301,14 @@ def _claude_quota_exhausted(line: str) -> bool:
             if isinstance(event.get("message"), str):
                 parts.append(event["message"])
             low = _ANSI_RE.sub("", " ".join(parts)).lower().replace("’", "'")
-            if "overloaded" in low or "529" in low:
+            if "overloaded" in low or _STATUS_529_RE.search(low):
                 return False
             return any(m in low for m in _CLAUDE_QUOTA_MARKERS)
         return False
 
     low = text.lower().replace("’", "'")
     cleaned = low.lstrip(_PREFIX_NOISE)
-    if "overloaded" in low or "529" in low:
+    if "overloaded" in low or _STATUS_529_RE.search(low):
         return False
     if cleaned.startswith(_CLAUDE_QUOTA_PREFIXES):
         return True

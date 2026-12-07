@@ -50,7 +50,7 @@ from sub_pool_client._shared import (
     release_lease,
     token_is_stale,
 )
-from sub_pool_client._swap import NoSwapAvailable, swap_credentials
+from sub_pool_client._swap import NoSwapAvailable, apply_swap_lease, swap_credentials
 
 
 log = logging.getLogger("sp")
@@ -1424,13 +1424,19 @@ async def run_session(
                             if proc.returncode is None:
                                 _forward(proc, signal.SIGTERM)
                             return True
-                        # Unbound -> unbound: apply in place directly without leasing twice.
-                        old_lease_id = current["lease"]["lease_id"]
-                        writer = provider.write_new_account or provider.write_credentials
-                        writer(session_dir / provider.cred_filename, new_lease)
-                        current["lease"] = new_lease
-                        with suppress(Exception):
-                            await pool.release(old_lease_id)
+                        # Unbound -> unbound: apply via shared swap helper so
+                        # same-lease detection, identity-aware credential write,
+                        # and write-failure lease cleanup match swap_credentials.
+                        try:
+                            await apply_swap_lease(
+                                pool, current, new_lease, session_dir, provider,
+                            )
+                        except NoSwapAvailable as e:
+                            if verbose:
+                                log.info("swap skipped: %s", e)
+                            slog.event("swap", result="none", from_account=old_account,
+                                       reason=_session_log.sample(str(e)))
+                            return False
                         refresh_wake.set()
                         slog.event("swap", result="ok", from_account=old_account,
                                    reason=_session_log.sample(health.get("reason") or "unhealthy"))

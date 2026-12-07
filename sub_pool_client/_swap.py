@@ -89,6 +89,24 @@ async def swap_credentials(
     except httpx.HTTPError as e:
         raise NoSwapAvailable(f"pool unreachable: {e}") from e
 
+    return await apply_swap_lease(pool, current, new_lease, session_dir, provider)
+
+
+async def apply_swap_lease(
+    pool: "PoolHTTP",
+    current: dict,
+    new_lease: dict,
+    session_dir: Path,
+    provider: "CliProvider",
+) -> dict:
+    """Apply an already-acquired replacement lease to `session_dir` and `current`.
+
+    Enforces the same race-safety and cleanup guarantees as `swap_credentials`:
+    rejects a no-op same `lease_id`, uses `write_new_account` only when the
+    account identity changed, releases `new_lease` if writing to disk fails,
+    mutates `current["lease"]` before awaiting release of the old lease.
+    """
+    old_lease_id = current["lease"]["lease_id"]
     if new_lease.get("lease_id") == old_lease_id:
         # Strategy handed back the same lease — happens if the CLI passes
         # `account=` and that account is still the only candidate. Not a
