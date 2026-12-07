@@ -107,6 +107,156 @@ RELEASE_ATTEMPTS = 3
 # model can run `env` (in a Harbor sandbox, trivially), and the key leases
 # every account in its sub-pool. The child has its own leased credential.
 POOL_ENV_VARS = ("SUB_POOL_KEY", "SUB_POOL_URL", "SUB_POOL_KEY_NAME")
+CLAUDE_BYPASS_ENV_VARS = (
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN", "OTEL_RESOURCE_INCLUDE_HOST",
+)
+# Keys inside Claude Code `settings*.json` `env` blocks that redirect traffic
+# away from Anthropic or override the leased OAuth credential.
+CLAUDE_SETTINGS_CONFLICT_VARS = (
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+)
+
+
+_ALL_SETTING_SOURCES = frozenset({"user", "project", "local"})
+
+
+def _parse_setting_sources(raw: Any) -> set[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return {s.strip().lower() for s in raw.split(",") if s.strip()}
+    return {str(s).strip().lower() for s in raw if str(s).strip()}
+
+
+def parse_claude_cli_settings_args(
+    args: tuple[str, ...],
+) -> tuple[list[str], set[str] | None]:
+    """Extract `--settings` values and `--setting-sources` from CLI args
+    (stopping at `--`), without failing on unrecognised flags."""
+    explicit: list[str] = []
+    sources: set[str] | None = None
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg == "--settings" and i + 1 < n:
+            explicit.append(args[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--settings="):
+            explicit.append(arg.partition("=")[2])
+            i += 1
+            continue
+        if arg == "--setting-sources" and i + 1 < n:
+            sources = _parse_setting_sources(args[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--setting-sources="):
+            sources = _parse_setting_sources(arg.partition("=")[2])
+            i += 1
+            continue
+        i += 1
+    return explicit, sources
+
+
+def _conflicting_env_keys(data: Any) -> list[str]:
+    if not isinstance(data, dict):
+        return []
+    env = data.get("env")
+    if not isinstance(env, dict):
+        return []
+    conflict_set = frozenset(CLAUDE_SETTINGS_CONFLICT_VARS)
+    return sorted({
+        k.upper() for k, v in env.items()
+        if isinstance(k, str) and k.upper() in conflict_set and v
+    })
+
+
+def check_claude_settings_conflicts(
+    config_dir: Path,
+    *,
+    cwd: Path | None = None,
+    setting_sources: Any = None,
+    explicit_settings: tuple[str, ...] | list[str] = (),
+) -> str | None:
+    """Return an error message if any Claude settings loaded for this session
+    define a conflicting endpoint or credential override in `env` (never
+    printing values); otherwise None.
+
+    Respects `setting_sources` (`user`, `project`, `local`; empty disables
+    file-based sources) and always checks explicit `--settings` /
+    `ClaudeAgentOptions.settings` paths or inline JSON objects."""
+    base_cwd = cwd if cwd is not None else Path.cwd()
+    sources = _parse_setting_sources(setting_sources)
+    if sources is None:
+        sources = set(_ALL_SETTING_SOURCES)
+
+    candidates: list[Path] = []
+    if "user" in sources:
+        candidates.append(config_dir / "settings.json")
+        candidates.append(config_dir / "settings.local.json")
+    if "project" in sources:
+        candidates.append(base_cwd / ".claude" / "settings.json")
+    if "local" in sources:
+        candidates.append(base_cwd / ".claude" / "settings.local.json")
+        candidates.append(config_dir / "settings.local.json")
+
+    seen: set[Path] = set()
+    hits: list[str] = []
+
+    def _check_file(p: Path) -> None:
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        try:
+            data = json.loads(p.read_text())
+        except (OSError, ValueError):
+            return
+        found = _conflicting_env_keys(data)
+        if found:
+            hits.append(f"{p} ({', '.join(found)})")
+
+    for p in candidates:
+        _check_file(p)
+
+    for raw in explicit_settings:
+        if not isinstance(raw, str):
+            continue
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        parsed_inline = False
+        if stripped.startswith("{"):
+            try:
+                data = json.loads(stripped)
+            except ValueError:
+                pass
+            else:
+                parsed_inline = True
+                found = _conflicting_env_keys(data)
+                if found:
+                    hits.append(f"explicit --settings ({', '.join(found)})")
+        if not parsed_inline:
+            p = Path(stripped)
+            if not p.is_absolute():
+                p = base_cwd / p
+            _check_file(p)
+
+    if not hits:
+        return None
+    return (
+        "conflicting Claude endpoint/credential overrides found in settings: "
+        + "; ".join(hits)
+        + " — remove them before leasing a pooled Claude account"
+    )
 
 
 def error_fields(exc: BaseException | None, kinds: tuple[type, ...]) -> dict:
@@ -520,7 +670,7 @@ def write_credentials(dir_: Path, bundle: dict) -> None:
 CLAUDE_CLIENT_ID_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 # Keys in `.claude.json` that belong to one leased account and must never be
 # shared across accounts via `~/.sub-pool/claude-home/.claude.json`.
-CLAUDE_ACCOUNT_ID_KEYS = ("userID", "machineID")
+CLAUDE_ACCOUNT_KEYS = ("userID", "machineID", "oauthAccount")
 
 
 def claude_client_ids_from_lease(lease: dict) -> tuple[str | None, str | None]:
@@ -555,7 +705,7 @@ def claude_home_lock(home: Path):
             os.close(fd)
 
 
-def sync_claude_config(dir_: Path, lease: dict) -> bool:
+def sync_claude_config(dir_: Path, lease: dict, *, account_changed: bool = False) -> bool:
     """Stamp the leased account's fixed `userID` and `machineID` into
     `dir_/.claude.json`, preserving all other keys (onboarding, mcpServers,
     user prefs).
@@ -565,12 +715,12 @@ def sync_claude_config(dir_: Path, lease: dict) -> bool:
     - If `dir_/.claude.json` is a symlink, reads through it to inherit its
       settings before atomically replacing the symlink with a per-session file
       (leaving the symlink target untouched).
-    - Returns True iff `dir_/.claude.json` was written; False when the lease
-      carries neither ID or when the file is already a regular file with
-      matching IDs.
+    - A known account change clears cached OAuth metadata, even when the
+      replacement lease came from a server that omits the installation IDs.
+    - Returns True iff the config was written.
     """
     uid, mid = claude_client_ids_from_lease(lease)
-    if uid is None and mid is None:
+    if uid is None and mid is None and not account_changed:
         return False
     p = dir_ / ".claude.json"
     is_link = p.is_symlink()
@@ -584,10 +734,17 @@ def sync_claude_config(dir_: Path, lease: dict) -> bool:
         if not isinstance(loaded, dict):
             raise ValueError(f"{p} is not a JSON object")
         data = loaded
-        if (not is_link
-                and (uid is None or data.get("userID") == uid)
-                and (mid is None or data.get("machineID") == mid)):
+        ids_match = ((uid is None or data.get("userID") == uid)
+                     and (mid is None or data.get("machineID") == mid))
+        if ids_match and not account_changed and not is_link:
             return False
+        if account_changed or not ids_match:
+            data.pop("oauthAccount", None)
+    if account_changed:
+        if uid is None:
+            data.pop("userID", None)
+        if mid is None:
+            data.pop("machineID", None)
     if uid is not None:
         data["userID"] = uid
     if mid is not None:
@@ -610,7 +767,7 @@ def sync_claude_config(dir_: Path, lease: dict) -> bool:
 
 def snapshot_claude_config(dir_: Path) -> tuple[str, object]:
     """Capture the pre-swap identity state of `dir_/.claude.json` so a failed
-    credential write can roll back ONLY `userID` / `machineID` without
+    credential write can roll back the account fields without
     clobbering other settings saved concurrently by `claude`.
 
     Distinguishes:
@@ -639,13 +796,12 @@ def snapshot_claude_config(dir_: Path) -> tuple[str, object]:
     if not isinstance(loaded, dict):
         return "unreadable", None
     return "ids", {
-        k: (k in loaded, loaded.get(k)) for k in CLAUDE_ACCOUNT_ID_KEYS
+        k: (k in loaded, loaded.get(k)) for k in CLAUDE_ACCOUNT_KEYS
     }
 
 
 def restore_claude_config(dir_: Path, snap: tuple[str, object]) -> None:
-    """Best-effort atomic rollback of `dir_/.claude.json`'s `userID` /
-    `machineID` to `snap`, preserving any other keys written concurrently.
+    """Restore the pre-write account fields, preserving other concurrent edits.
 
     Never truncates `dir_/.claude.json` in place and never deletes a file that
     was unreadable or now contains user settings beyond `userID`/`machineID`.
@@ -674,7 +830,7 @@ def restore_claude_config(dir_: Path, snap: tuple[str, object]) -> None:
         if not isinstance(current, dict):
             return
         if kind == "missing":
-            for k in CLAUDE_ACCOUNT_ID_KEYS:
+            for k in CLAUDE_ACCOUNT_KEYS:
                 current.pop(k, None)
             if not current:
                 p.unlink(missing_ok=True)
@@ -752,6 +908,46 @@ def cleanup_dir(dir_: Path) -> None:
         pass
 
 
+async def cleanup_dir_if_released(dir_: Path, expected_lease_id: str) -> bool:
+    """Remove `dir_` while holding its meta lock ONLY if no live holders exist
+    and no newer lease has taken over the directory.
+
+    Prevents an exiting holder (returning from `DELETE /credentials/lease/...`)
+    from deleting a directory that a concurrent new session already reclaimed.
+    """
+    lock_path = dir_ / ".meta.lock"
+    meta_path = dir_ / "meta.json"
+    async with _process_lock(str(dir_.resolve())):
+        if not dir_.exists():
+            return False
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return False
+        try:
+            await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+            if not os.fstat(fd).st_nlink:
+                return False
+            try:
+                raw = meta_path.read_text() if meta_path.exists() else "{}"
+                data = json.loads(raw or "{}")
+            except (OSError, ValueError):
+                data = {}
+            meta = Meta.from_json(data)
+            live_holders = [p for p in (meta.holders or []) if _pid_alive(p)]
+            if live_holders:
+                return False
+            if meta.lease_id is not None and meta.lease_id != expected_lease_id:
+                return False
+            cleanup_dir(dir_)
+            return True
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
 # A dir is only swept once it has also been untouched this long: pid liveness
 # alone can be wrong (another container's pids look dead here, a reused pid
 # looks alive).
@@ -808,8 +1004,11 @@ def sweep_stale_dirs(root: Path, max_age_s: float = STALE_DIR_AGE_S) -> None:
 __all__ = [
     "DEFAULT_ROOT",
     "Meta",
+    "check_claude_settings_conflicts",
+    "parse_claude_cli_settings_args",
     "claude_home_lock",
     "cleanup_dir",
+    "cleanup_dir_if_released",
     "dir_key",
     "locked_meta",
     "read_credentials",

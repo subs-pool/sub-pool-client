@@ -17,8 +17,10 @@ import datetime
 import json
 import logging
 import os
+import re
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,8 +28,11 @@ import click
 
 from sub_pool_client import _cred_guard, _usage
 from sub_pool_client._shared import (
-    CLAUDE_ACCOUNT_ID_KEYS,
+    CLAUDE_ACCOUNT_KEYS,
+    CLAUDE_BYPASS_ENV_VARS,
+    check_claude_settings_conflicts,
     claude_home_lock,
+    parse_claude_cli_settings_args,
     restore_claude_config,
     snapshot_claude_config,
     sync_claude_config,
@@ -36,7 +41,7 @@ from sub_pool_client._shared import (
 log = logging.getLogger(__name__)
 
 
-def _write_claude_credentials(path: Path, lease: dict) -> None:
+def _write_claude_credentials(path: Path, lease: dict, *, account_changed: bool = False) -> None:
     """Write `.credentials.json` in the shape the `claude` CLI reads.
 
     `refreshToken` is intentionally blanked — the pool owns the refresh
@@ -61,7 +66,7 @@ def _write_claude_credentials(path: Path, lease: dict) -> None:
     # credential write itself fails after `.claude.json` was modified, roll
     # `.claude.json` back to its prior state.
     claude_snap = snapshot_claude_config(path.parent)
-    claude_changed = sync_claude_config(path.parent, lease)
+    claude_changed = sync_claude_config(path.parent, lease, account_changed=account_changed)
     try:
         _atomic_write_json(path, payload)
     except BaseException:
@@ -173,13 +178,7 @@ def _muse_quota_exhausted(line: str) -> bool:
 # What claude prints when Anthropic has stopped the account until its owner
 # completes a verification check ("Your account can't receive replies from
 # Claude right now. ... Anthropic Verification Portal: https://portal...").
-# Mirrors sub_pool.accounts._VERIFICATION_MARKERS.
-_CLAUDE_VERIFICATION_MARKERS = (
-    "portal.anthropic.com/verify",
-    "anthropic verification portal",
-    "can't receive replies from claude",
-    "can\u2019t receive replies from claude",
-)
+# Mirrors sub_pool.accounts.is_verification_block.
 ACCOUNT_VERIFICATION_CODE = "AccountVerificationRequired"
 # The account's organization turned off Claude subscription access for Claude
 # Code ("Your organization has disabled Claude subscription access for Claude
@@ -192,11 +191,45 @@ _CLAUDE_ORG_DISABLED_MARKERS = (
 )
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_PREFIX_NOISE = " \t✗✘●⎿⚠•*->:"
+
+
+def _check_claude_cli_config(home: Path, args: tuple[str, ...]) -> str | None:
+    explicit, sources = parse_claude_cli_settings_args(args)
+    return check_claude_settings_conflicts(
+        home, setting_sources=sources, explicit_settings=explicit,
+    )
+
+
 def _claude_account_blocked(line: str) -> str | None:
     """The error code to report when this line says upstream has blocked the
     account until someone acts; None otherwise."""
-    low = line.lower()
-    if any(m in low for m in _CLAUDE_VERIFICATION_MARKERS):
+    text = _ANSI_RE.sub("", line).strip()
+    structured = text.startswith("{")
+    if structured:
+        try:
+            event = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        if event.get("type") in ("user", "assistant"):
+            return None
+        if event.get("type") == "result" and event.get("is_error") is True:
+            text = event.get("result")
+        elif event.get("type") == "error" or event.get("error_status", event.get("status")) == 403:
+            detail = event.get("error")
+            text = detail.get("message") if isinstance(detail, dict) else event.get("message") or detail
+        else:
+            return None
+        if not isinstance(text, str):
+            return None
+    low = _ANSI_RE.sub("", text).strip().lower().replace("’", "'")
+    cleaned = low.lstrip(_PREFIX_NOISE)
+    if ((structured or cleaned.startswith(("api error", "error:", "your account")))
+            and "can't receive replies from claude" in low
+            and ("portal.anthropic.com/verify" in low or "anthropic verification portal" in low)):
         return ACCOUNT_VERIFICATION_CODE
     if any(m in low for m in _CLAUDE_ORG_DISABLED_MARKERS):
         return ORG_OAUTH_DISABLED_CODE
@@ -228,11 +261,9 @@ def _seed_claude_home(home: Path) -> None:
             return
         _atomic_write_json(claude_json, {
             "hasCompletedOnboarding": True,
-            "lastOnboardingVersion": "2.1.144",
         })
 
 
-_CLAUDE_HOME_STRIP_KEYS = (*CLAUDE_ACCOUNT_ID_KEYS, "oauthAccount")
 # Container dicts in `.claude.json` whose children are independent entries
 # (so deleting the whole container in one session still preserves entries added
 # or edited concurrently by another session without resurrecting untouched ones).
@@ -343,7 +374,7 @@ def _init_claude_session(home: Path, session_dir: Path) -> None:
             except (OSError, ValueError) as e:
                 log.warning("failed to read %s while initializing session: %s", src, e)
                 base_captured = False
-    for key in _CLAUDE_HOME_STRIP_KEYS:
+    for key in CLAUDE_ACCOUNT_KEYS:
         data.pop(key, None)
     _prune_stale_session_bases()
     _CLAUDE_SESSION_BASES[session_dir.resolve()] = (
@@ -372,7 +403,7 @@ def _commit_claude_session(session_dir: Path, home: Path) -> Path | None:
         return None
     if not isinstance(session_data, dict):
         return None
-    for key in _CLAUDE_HOME_STRIP_KEYS:
+    for key in CLAUDE_ACCOUNT_KEYS:
         session_data.pop(key, None)
 
     if base is _BASE_UNAVAILABLE:
@@ -420,7 +451,7 @@ def _commit_claude_session(session_dir: Path, home: Path) -> Path | None:
                         return src
                     return None
                 home_data = loaded
-            for key in _CLAUDE_HOME_STRIP_KEYS:
+            for key in CLAUDE_ACCOUNT_KEYS:
                 if key in home_data:
                     had_identity = True
                     home_data.pop(key, None)
@@ -682,6 +713,13 @@ class CliProvider:
     # args -> whether they run the CLI's one-shot / scripted mode rather than
     # its TUI. Such a run is never leased as interactive (see is_interactive).
     scripted_args: Callable[[tuple[str, ...]], bool] = _print_flag
+    # Exact names of local state entries to keep inside a single session.
+    private_entries: tuple[str, ...] = ()
+    # A confirmed account change may require clearing cached account metadata.
+    write_new_account: Callable[[Path, dict], None] | None = None
+    # Pre-lease local settings check (e.g. conflicting ANTHROPIC_BASE_URL in
+    # settings.json or --settings); returns an error message to abort before leasing.
+    check_local_config: Callable[[Path, tuple[str, ...]], str | None] | None = None
 
 
 def is_interactive(provider: "CliProvider", args: tuple[str, ...]) -> bool:
@@ -702,14 +740,13 @@ CLAUDE = CliProvider(
     config_dir_env="CLAUDE_CONFIG_DIR",
     cred_filename=".credentials.json",
     cred_skip_prefixes=(".credentials", ".claude.json"),
+    private_entries=("statsig", "telemetry", "cache"),
     home_subdir="claude-home",
-    bypass_env_vars=(
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-    ),
+    bypass_env_vars=CLAUDE_BYPASS_ENV_VARS,
     lease_body_extras={},
     write_credentials=_write_claude_credentials,
+    write_new_account=partial(_write_claude_credentials, account_changed=True),
+    check_local_config=_check_claude_cli_config,
     init_home=_seed_claude_home,
     init_session=_init_claude_session,
     commit_session=_commit_claude_session,

@@ -140,6 +140,23 @@ def looks_like_auth_failure(line: str) -> bool:
     text = line.strip()
     if not text:
         return False
+    low = text.lower().replace("’", "'")
+    if (any(m in low for m in (
+            "cdn enforcing a region or network policy",
+            "error code: 1020",
+            "error 1020",
+            "not available in your country",
+            "not available in your region",
+            "region is not supported",
+            "unsupported region",
+            "country, region, or territory not supported",
+            "request blocked by cloudflare",
+        ))
+            or ("cloudflare" in low and ("access denied" in low or "blocked" in low))
+            or ("model:" in low and "is suspended" in low)):
+        # Refreshing a credential cannot resolve this rejection. The original
+        # error still goes to the caller through the output pump.
+        return False
     try:
         if text[0] in "{[":
             payload = json.loads(text)
@@ -154,7 +171,6 @@ def looks_like_auth_failure(line: str) -> bool:
         pass  # not JSON — fall through to the literal scan
     except Exception:  # noqa: BLE001
         return False
-    low = text.lower()
     return any(lit in low for lit in _AUTH_LITERALS)
 
 

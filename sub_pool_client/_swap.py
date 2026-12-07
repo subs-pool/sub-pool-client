@@ -99,7 +99,13 @@ async def swap_credentials(
     # Write disk first so a `write_credentials` exception leaves the
     # caller's view (`current`) consistent with what's actually on disk.
     try:
-        provider.write_credentials(session_dir / provider.cred_filename, new_lease)
+        old = current["lease"]
+        identity_key = ("pool_account_id" if old.get("pool_account_id") is not None
+                        and new_lease.get("pool_account_id") is not None else "account")
+        writer = provider.write_credentials
+        if provider.write_new_account and old.get(identity_key) != new_lease.get(identity_key):
+            writer = provider.write_new_account
+        writer(session_dir / provider.cred_filename, new_lease)
     except BaseException:
         # Release the unused replacement lease so a disk failure doesn't leak it.
         with suppress(Exception):

@@ -464,8 +464,8 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     os.replace(tmp, path)
 
 
-def _is_per_session(name: str, prefixes: tuple[str, ...]) -> bool:
-    return any(name.startswith(p) for p in prefixes)
+def _is_per_session(name: str, provider: CliProvider) -> bool:
+    return name in provider.private_entries or name.startswith(provider.cred_skip_prefixes)
 
 
 def _merge_into(src: Path, dst: Path) -> None:
@@ -506,7 +506,7 @@ def commit_session_to_home(
         return None
     home.mkdir(parents=True, exist_ok=True)
     for entry in session_dir.iterdir():
-        if _is_per_session(entry.name, provider.cred_skip_prefixes):
+        if _is_per_session(entry.name, provider):
             continue
         if entry.is_symlink():
             continue
@@ -589,7 +589,7 @@ def setup_session_dir(
     if provider.init_home is not None:
         provider.init_home(home)
     for entry in home.iterdir():
-        if _is_per_session(entry.name, provider.cred_skip_prefixes):
+        if _is_per_session(entry.name, provider):
             continue
         target = session_dir / entry.name
         if target.is_symlink() or target.exists():
@@ -909,6 +909,11 @@ async def run_session(
             return 2
     chosen_account = account or cfg.default_account_for(provider)
     home_dir = SP_ROOT / provider.home_subdir
+    if provider.check_local_config is not None:
+        config_err = provider.check_local_config(home_dir, tuple(prompt_args))
+        if config_err:
+            click.echo(f"[sp-{provider.name}] {config_err}", err=True)
+            return 2
     user_id = os.environ.get("USER") or os.environ.get("USERNAME")
     # Declared once at startup: a lease is model-stable in practice, and the
     # upstream CLI's own `/model` switch mid-session is out of scope (the pool

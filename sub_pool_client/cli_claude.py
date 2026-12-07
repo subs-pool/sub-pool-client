@@ -37,14 +37,116 @@ from claude's result lines when stdout is `--output-format json` /
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import subprocess
 import sys
+from pathlib import Path
 
 import click
 
 from sub_pool_client._cli_core import (
-    run_add_key, run_session, run_setup, run_status, run_whoami, run_capacity,
+    SP_ROOT, run_add_key, run_session, run_setup, run_status, run_whoami, run_capacity,
 )
 from sub_pool_client._cli_provider import CLAUDE
+
+
+_DOCTOR_TELEMETRY_VARS = (
+    "DISABLE_TELEMETRY",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_ATTRIBUTION_HEADER",
+    "DISABLE_ERROR_REPORTING",
+)
+_TRACE_URL = "https://claude.ai/cdn-cgi/trace"
+
+
+def _probe_trace(ip_flag: str) -> tuple[str | None, str | None, str | None]:
+    """Fetch Cloudflare trace over `-4` or `-6`. Returns `(ip, loc, err)`."""
+    try:
+        proc = subprocess.run(
+            ["curl", ip_flag, "-sS", "--max-time", "5", _TRACE_URL],
+            capture_output=True, text=True, check=False, timeout=7,
+        )
+    except FileNotFoundError:
+        return None, None, "curl not found"
+    except subprocess.TimeoutExpired:
+        return None, None, "timeout"
+    except OSError as e:
+        return None, None, str(e)
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip().splitlines()
+        return None, None, err[-1] if err else f"exit {proc.returncode}"
+    fields: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, _, v = line.partition("=")
+            fields[k.strip()] = v.strip()
+    return fields.get("ip"), fields.get("loc"), None
+
+
+def _doctor(*, network: bool = False) -> None:
+    """Inspect local configuration without opening a lease or printing values."""
+    names = (
+        *CLAUDE.bypass_env_vars,
+        *_DOCTOR_TELEMETRY_VARS,
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    )
+
+    def show(label: str, env: dict) -> None:
+        found = sorted({k.upper() for k in env if k.upper() in names and env[k]})
+        click.echo(f"{label}: {', '.join(found) or 'none'}")
+
+    show("Environment overrides", dict(os.environ))
+    tz = os.environ.get("TZ", "").strip()
+    click.echo(f"TZ: {tz or 'system default'}")
+
+    settings_targets: list[tuple[str, Path, bool]] = [
+        ("Personal settings", Path.home() / ".claude" / "settings.json", True),
+        ("Personal local settings", Path.home() / ".claude" / "settings.local.json", False),
+        ("Pool settings", SP_ROOT / CLAUDE.home_subdir / "settings.json", True),
+        ("Project settings", Path.cwd() / ".claude" / "settings.json", False),
+        ("Project local settings", Path.cwd() / ".claude" / "settings.local.json", False),
+    ]
+    for label, path, report_absent in settings_targets:
+        try:
+            data = json.loads(path.read_text())
+        except FileNotFoundError:
+            if report_absent:
+                click.echo(f"{label}: file absent")
+            continue
+        except (OSError, ValueError):
+            click.echo(f"{label}: unable to read settings")
+            continue
+        if not isinstance(data, dict):
+            click.echo(f"{label}: invalid settings format")
+            continue
+        env = data.get("env")
+        if env is None:
+            env = {}
+        if isinstance(env, dict):
+            show(label, env)
+        else:
+            click.echo(f"{label}: invalid settings format")
+
+    if network:
+        ip4, loc4, err4 = _probe_trace("-4")
+        ip6, loc6, err6 = _probe_trace("-6")
+        if err4:
+            click.echo(f"IPv4 trace: failed ({err4})")
+        else:
+            click.echo(f"IPv4 trace: ip={ip4 or '?'} loc={loc4 or '?'}")
+        if err6:
+            click.echo(f"IPv6 trace: unreachable/disabled ({err6})")
+        else:
+            click.echo(f"IPv6 trace: ip={ip6 or '?'} loc={loc6 or '?'}")
+        if loc4 and loc6 and loc4 != loc6:
+            click.echo(
+                f"WARNING: IPv4 ({loc4}) and IPv6 ({loc6}) exit locations differ — "
+                "IPv6 traffic may be bypassing your proxy.",
+                err=True,
+            )
+    else:
+        click.echo("Network trace: skipped (pass '--doctor --network' to check IPv4/IPv6 consistency)")
 
 
 @click.command(
@@ -54,6 +156,7 @@ from sub_pool_client._cli_provider import CLAUDE
 @click.argument("claude_args", nargs=-1, type=click.UNPROCESSED)
 @click.option("--setup", is_flag=True, help="One-time pool config wizard.")
 @click.option("--status", is_flag=True, help="Show current config + exit.")
+@click.option("--doctor", is_flag=True, help="Check local overrides (add --network to also probe IPv4/IPv6 trace).")
 @click.option("--key", "key_name", default=None, metavar="NAME",
               help="Use the API key saved under NAME in cli.toml (see --add-key).")
 @click.option("--whoami", is_flag=True,
@@ -72,7 +175,10 @@ from sub_pool_client._cli_provider import CLAUDE
               help="Override path to `claude` binary.")
 @click.option("--verbose", is_flag=True,
               help="Print swap / refresh events to stderr.")
-def main(claude_args, setup, status, key_name, whoami, capacity, add_key, allow_degraded, account, claude_bin, verbose) -> None:
+def main(claude_args, setup, status, doctor, key_name, whoami, capacity, add_key, allow_degraded, account, claude_bin, verbose) -> None:
+    if doctor:
+        _doctor(network="--network" in claude_args)
+        return
     if setup:
         sys.exit(run_setup(CLAUDE))
     if status:

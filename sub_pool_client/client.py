@@ -63,9 +63,12 @@ from sub_pool_client._shared import (
     shielded_cleanup,
     error_fields,
     POOL_ENV_VARS,
+    CLAUDE_BYPASS_ENV_VARS,
+    check_claude_settings_conflicts,
     LeaseRequestId,
     check_pool_url,
     cleanup_dir,
+    cleanup_dir_if_released,
     dir_key,
     jittered,
     locked_meta,
@@ -177,19 +180,40 @@ class PooledClient(ClaudeSDKClient):
         )
         await sweep_stale_dirs_once()
         self._dir = shared_dir(key)
+        opt_cwd = getattr(self._base_options, "cwd", None)
+        extra_args = getattr(self._base_options, "extra_args", None) or {}
+        explicit_settings: list[str] = []
+        opt_settings = getattr(self._base_options, "settings", None)
+        if isinstance(opt_settings, str) and opt_settings.strip():
+            explicit_settings.append(opt_settings)
+        extra_settings = extra_args.get("settings")
+        if isinstance(extra_settings, str) and extra_settings.strip():
+            explicit_settings.append(extra_settings)
+        setting_sources = getattr(self._base_options, "setting_sources", None)
+        if "setting-sources" in extra_args:
+            setting_sources = extra_args["setting-sources"] or ""
+        elif setting_sources is None and getattr(self._base_options, "skills", None) is not None:
+            setting_sources = ("user", "project")
+        config_err = check_claude_settings_conflicts(
+            self._dir,
+            cwd=Path(opt_cwd) if opt_cwd else None,
+            setting_sources=setting_sources,
+            explicit_settings=explicit_settings,
+        )
+        if config_err:
+            raise PoolError("ConfigConflict", config_err)
 
         await self._join_or_acquire_lease()
 
         # Tell the CLI where to find .credentials.json
         self._base_options.env["CLAUDE_CONFIG_DIR"] = str(self._dir)
-        # Any stale override would shadow .credentials.json and defeat
-        # the whole shared-refresh model, so drop it explicitly.
-        self._base_options.env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-        # The SDK spawns claude with {**os.environ, **options.env}, so a key
-        # can't be removed, only blanked: the child must not see the pool key.
-        for k in POOL_ENV_VARS:
-            if k in os.environ and k not in self._base_options.env:
+        # The SDK overlays options.env on os.environ. Removing an option
+        # alone would expose the parent's endpoint or credentials again.
+        for k in (*POOL_ENV_VARS, *CLAUDE_BYPASS_ENV_VARS):
+            if k in os.environ:
                 self._base_options.env[k] = ""
+            else:
+                self._base_options.env.pop(k, None)
 
         try:
             ClaudeSDKClient.__init__(self, options=self._base_options)
@@ -297,6 +321,13 @@ class PooledClient(ClaudeSDKClient):
                     return
 
                 # No live holders → we're the first in. Acquire lease.
+                prior_account = meta.account
+                prior_account_id = meta.account_id
+                had_prior = (
+                    meta.lease_id is not None
+                    or prior_account_id is not None
+                    or prior_account is not None
+                )
                 if meta.lease_id:
                     # Every holder of the previous lease died without
                     # releasing it. It still counts against the account
@@ -315,11 +346,17 @@ class PooledClient(ClaudeSDKClient):
                         "MissingBundle",
                         "lease response did not include a credentials bundle",
                     )
-                sync_claude_config(self._dir, lease)
-                write_credentials(self._dir, bundle)
+                new_account = lease.get("account")
+                new_account_id = lease.get("pool_account_id")
+                changed_account = had_prior and (
+                    (prior_account_id != new_account_id
+                     if prior_account_id is not None and new_account_id is not None
+                     else (prior_account is None or prior_account != new_account))
+                )
+                self._write_lease_files(lease, bundle, account_changed=changed_account)
                 self._lease_id = new_lease_id
-                self._lease_account = lease.get("account")
-                self._lease_account_id = lease.get("pool_account_id")
+                self._lease_account = new_account
+                self._lease_account_id = new_account_id
                 self._lease_request_id = lease.get("request_id")
                 self._token_expires_at = float(
                     bundle.get("expires_at") or lease.get("token_expires_at") or 0.0
@@ -377,7 +414,7 @@ class PooledClient(ClaudeSDKClient):
 
         if last_out and lease_id_to_release is not None:
             await self._delete_lease(lease_id_to_release, exc, usage=usage)
-            cleanup_dir(self._dir)
+            await cleanup_dir_if_released(self._dir, lease_id_to_release)
 
     # ============================================================ heartbeat
     async def _heartbeat_loop(self, interval_s: float = 30.0) -> None:
@@ -610,6 +647,23 @@ class PooledClient(ClaudeSDKClient):
             lease_gone=bool(health.get("lease_gone")),
         )
 
+    def _write_lease_files(
+        self, lease: dict, bundle: dict, *, account_changed: bool,
+    ) -> None:
+        """Atomically sync `.claude.json` and `.credentials.json` for `lease`,
+        rolling `.claude.json` back if writing `.credentials.json` fails."""
+        assert self._dir is not None
+        claude_snap = snapshot_claude_config(self._dir)
+        claude_changed = sync_claude_config(
+            self._dir, lease, account_changed=account_changed,
+        )
+        try:
+            write_credentials(self._dir, bundle)
+        except BaseException:
+            if claude_changed:
+                restore_claude_config(self._dir, claude_snap)
+            raise
+
     async def _swap_account(self, *, reason: str, lease_gone: bool = False) -> None:
         """Lease a replacement account and rewrite the shared credential in
         place so the running CLI picks it up on its next request. Only the poll
@@ -682,14 +736,10 @@ class PooledClient(ClaudeSDKClient):
         committed = False
         try:
             async with locked_meta(self._dir) as meta:
-                claude_snap = snapshot_claude_config(self._dir)
-                claude_changed = sync_claude_config(self._dir, lease)
-                try:
-                    write_credentials(self._dir, bundle)
-                except BaseException:
-                    if claude_changed:
-                        restore_claude_config(self._dir, claude_snap)
-                    raise
+                changed_account = (old_account_id != new_account_id
+                                   if old_account_id is not None and new_account_id is not None
+                                   else old_account != new_account)
+                self._write_lease_files(lease, bundle, account_changed=changed_account)
                 meta.lease_id = new_lease_id
                 meta.account = new_account
                 meta.account_id = new_account_id

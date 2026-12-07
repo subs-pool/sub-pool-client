@@ -108,7 +108,7 @@ pool_home="$HOME/.sub-pool/claude-home"
 # temporary CLAUDE_CONFIG_DIR. The OAuth credential itself stays private to
 # sp-claude and is never copied into the job output.
 mkdir -p "$pool_home"
-for name in debug projects shell-snapshots statsig todos skills; do
+for name in debug projects shell-snapshots todos skills; do
     mkdir -p "$harbor_sessions/$name"
     if [ ! -e "$pool_home/$name" ] && [ ! -L "$pool_home/$name" ]; then
         ln -s "$harbor_sessions/$name" "$pool_home/$name"
