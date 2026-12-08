@@ -1390,24 +1390,36 @@ def clone_claude_session_with_new_id(
 # Claude CLI flags known to take a following value token (so we don't mistake
 # a flag's value for a positional prompt when building cold-resume args).
 _CLAUDE_VALUE_FLAGS = frozenset({
-    "--model", "--fallback-model", "--output-format", "--input-format",
-    "--permission-mode", "--max-turns", "--max-budget-usd",
-    "--system-prompt", "--append-system-prompt", "--mcp-config",
-    "--settings", "--setting-sources", "--add-dir", "--allowedTools",
-    "--allowed-tools", "--disallowedTools", "--disallowed-tools",
-    "--tools", "--agents", "--agent", "--betas", "--effort",
-    "--json-schema", "--permission-prompt-tool", "--plugin-dir",
-    "--debug-file", "--file", "--max-thinking-tokens",
+    "-n", "--name", "--model", "--fallback-model", "--output-format",
+    "--input-format", "--permission-mode", "--permission-prompts",
+    "--max-turns", "--max-budget-usd", "--system-prompt",
+    "--system-prompt-file", "--append-system-prompt",
+    "--append-system-prompt-file", "--system-prompt-snapshot",
+    "--autocompact", "--environment", "--mcp-config", "--settings",
+    "--setting-sources", "--add-dir", "--allowedTools", "--allowed-tools",
+    "--disallowedTools", "--disallowed-tools", "--tools", "--agents",
+    "--agent", "--betas", "--effort", "--json-schema",
+    "--permission-prompt-tool", "--plugin-dir", "--plugin-url",
+    "--remote-control-session-name-prefix", "--debug-file", "--file",
+    "--max-thinking-tokens",
 })
 _CLAUDE_VARIADIC_FLAGS = frozenset({
     "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
-    "--add-dir", "--tools", "--betas",
+    "--add-dir", "--tools", "--betas", "--mcp-config", "--file",
+})
+_CLAUDE_OPTIONAL_VALUE_FLAGS = frozenset({
+    "-d", "--debug", "-w", "--worktree", "--remote-control",
+    "--prompt-suggestions", "--cloud", "--teleport", "--from-pr",
 })
 _CLAUDE_BOOL_FLAGS = frozenset({
-    "--verbose", "--debug", "--dangerously-skip-permissions",
+    "--verbose", "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions", "--include-partial-messages",
-    "--replay-user-messages", "--no-session-persistence",
-    "--chrome", "--no-chrome", "--ide", "--strict-mcp-config",
+    "--include-hook-events", "--replay-user-messages",
+    "--no-session-persistence", "--chrome", "--no-chrome", "--ide",
+    "--strict-mcp-config", "--ax-screen-reader", "--bg", "--background",
+    "--bare", "--brief", "--desktop", "--disable-slash-commands",
+    "--exclude-dynamic-system-prompt-sections", "--forward-subagent-text",
+    "--restricted", "--safe-mode", "--tmux", "-h", "--help", "-v", "--version",
 })
 
 
@@ -1486,15 +1498,36 @@ def build_claude_cold_resume_args(
             else:
                 i += 1
             continue
-        # Preserve unknown `--flag val` pairs when `val` isn't a trailing prompt
-        # (i.e. more flags follow it), so future CLI flags don't lose their value.
-        if (
-            tok.startswith("--")
+        # Preserve optional-value flags (e.g. `-d [filter]`, `-w [name]`) with
+        # their following value token when one is present (matching Commander.js).
+        if tok in _CLAUDE_OPTIONAL_VALUE_FLAGS:
+            kept.append(tok)
+            if i + 1 < len(orig_args) and not orig_args[i + 1].startswith("-"):
+                kept.append(orig_args[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        # Preserve unknown `-x val` / `--flag val` pairs (when not a known
+        # boolean flag), including at the end of args, so future value-taking
+        # CLI flags don't lose their value and swallow `--resume <new_sid>`.
+        is_unknown_flag = (
+            tok not in _CLAUDE_BOOL_FLAGS
             and "=" not in tok
-            and tok not in _CLAUDE_BOOL_FLAGS
-            and i + 2 < len(orig_args)
+            and (
+                (tok.startswith("--") and len(tok) > 2)
+                or (tok.startswith("-") and not tok.startswith("--") and len(tok) == 2)
+            )
+        )
+        if (
+            is_unknown_flag
+            and i + 1 < len(orig_args)
             and not orig_args[i + 1].startswith("-")
-            and orig_args[i + 2].startswith("-")
+            and (
+                (i + 2 < len(orig_args) and orig_args[i + 2].startswith("-"))
+                or i + 2 == len(orig_args)
+                or (i + 3 == len(orig_args) and not orig_args[i + 2].startswith("-"))
+            )
         ):
             kept.append(tok)
             kept.append(orig_args[i + 1])
