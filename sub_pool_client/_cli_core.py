@@ -28,7 +28,7 @@ import httpx
 
 from sub_pool_client._client_id import client_headers
 from sub_pool_client import (
-    _api_proxy, _auth_watch, _cred_guard, _egress_proxy, _mitm_proxy, _session_log, _sessions, _usage,
+    _api_proxy, _auth_watch, _cred_guard, _egress_proxy, _mitm_proxy, _session_log, _sessions, _skill_sync, _usage,
 )
 from sub_pool_client._client_id import client_version
 from sub_pool_client._cli_provider import ACCOUNT_VERIFICATION_CODE, CliProvider, is_interactive
@@ -559,12 +559,29 @@ async def _whoami_entries(
 async def _whoami(cfg: Config, kind: str, names: list[str]) -> list[str]:
     entries, info = await _whoami_entries(cfg, kind, names)
     out: list[str] = []
+    keys = cfg.all_keys()
+    if cfg.key_name not in keys:
+        keys = {cfg.key_name: cfg.api_key, **keys}
+    verified_key: str | None = None
     for name, chosen, r, err in entries:
         out += _whoami_lines(name, chosen, r, err)
+        if err is None and r is not None and r.status_code == 200:
+            if chosen or verified_key is None:
+                verified_key = keys.get(name)
     if info is not None:
         cl = info.get("client") or {}
         out.append(f"your IP {info.get('your_ip')}   client {cl.get('sent') or kind}"
                    + (f"   minimum {cl['min_version']}" if cl.get("min_version") else ""))
+    if verified_key:
+        await _skill_sync.sync_skill_from_pool(
+            cfg.pool_url,
+            verified_key,
+            kind=kind,
+            root=SP_ROOT,
+            claude_home=(SP_ROOT / "claude-home") if kind == "sp-claude" else None,
+            interactive=_is_interactive_tty(),
+            timeout_s=3.0,
+        )
     return out
 
 
@@ -1564,6 +1581,7 @@ async def run_session(
     # before `try:` so early returns (e.g. initial lease 503) never trip
     # UnboundLocalError in the outer `finally:`.
     pending_cold_lease_outer: dict | None = None
+    skill_sync_task: asyncio.Task[str] | None = None
     try:
         try:
             lease = await pool.lease(
@@ -1584,6 +1602,21 @@ async def run_session(
             "lease", result="ok", model=required_model,
             expires_in_s=round(float(lease.get("token_expires_at") or 0) - time.time()),
         )
+        # Key just passed server-side auth on /credentials/lease: best-effort
+        # background install/update of the `subpool` skill (interactive runs
+        # only by default — skipped for `-p`, scripted runs, containers, and Harbor).
+        if _skill_sync.skill_sync_enabled(interactive=interactive):
+            skill_sync_task = asyncio.create_task(
+                _skill_sync.sync_skill_from_pool(
+                    cfg.pool_url,
+                    cfg.api_key,
+                    kind=f"sp-{provider.name}",
+                    root=SP_ROOT,
+                    claude_home=home_dir if provider.name == "claude" else None,
+                    interactive=interactive,
+                ),
+                name=f"sp-{provider.name}-skill-sync",
+            )
         if verbose:
             log.info("leased %s (lease_id=%s)",
                      lease.get("account"), lease.get("lease_id"))
@@ -2334,6 +2367,14 @@ async def run_session(
             await pool.release(current["lease"]["lease_id"], usage=usage)
             slog.event("released", usage=None if usage is None else {
                 k: usage.get(k) for k in ("input_tokens", "output_tokens", "model")})
+        if skill_sync_task is not None:
+            if not skill_sync_task.done():
+                with suppress(asyncio.TimeoutError, TimeoutError, Exception):
+                    await asyncio.wait_for(asyncio.shield(skill_sync_task), timeout=0.5)
+                if not skill_sync_task.done():
+                    skill_sync_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await skill_sync_task
         await pool.aclose()
         _session_log.CURRENT.reset(slog_token)
         if provider.name in _COLLECTED:

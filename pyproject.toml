@@ -22,6 +22,7 @@ sp-muse = "sub_pool_client.cli_muse:main"
 sp-antigravity = "sub_pool_client.cli_antigravity:main"
 sp-agy = "sub_pool_client.cli_antigravity:main"
 sp-sessions = "sub_pool_client.cli_sessions:main"
+sp-egress-sidecar = "sub_pool_client.egress_sidecar:main"
 
 [build-system]
 requires = ["hatchling", "hatch-vcs"]
