@@ -1913,6 +1913,9 @@ async def run_session(
             observed_sid: str | None = known_session_id
             started_at = time.time()
             proc: asyncio.subprocess.Process | None = None
+            proxy: "_api_proxy.KeySwappingProxy | None" = None
+            mitm: "_mitm_proxy.MitmProxy | None" = None
+            egress_proxy: "_egress_proxy.LocalEgressProxy | None" = None
             try:
                 if provider.home_overlay:
                     session_dir = build_home_overlay(
@@ -1931,7 +1934,6 @@ async def run_session(
                 # key-swapping proxy in front of its API traffic (see _api_proxy),
                 # unless the user already redirected it themselves.
                 spec = provider.api_proxy
-                proxy: "_api_proxy.KeySwappingProxy | None" = None
                 child_args = tuple(run_args)
                 swap_ready = asyncio.Event()
                 if spec is not None and not spec.opted_out(child_args):
@@ -1956,7 +1958,6 @@ async def run_session(
                     child_args = (*spec.args_for(origin), *child_args)
                     if verbose:
                         log.info("api proxy on %s", origin)
-                mitm: "_mitm_proxy.MitmProxy | None" = None
                 if provider.mitm is not None:
                     async def _mitm_refresh(lease_id: str) -> None:
                         await swap_ready.wait()
@@ -2002,7 +2003,6 @@ async def run_session(
                 # standalone gateway is active). Routes only Anthropic domains
                 # through the gateway (strict fail-closed) and leaves all
                 # developer traffic (git/npm/pip/localhost) untouched.
-                egress_proxy: "_egress_proxy.LocalEgressProxy | None" = None
                 if (
                     provider.name == "claude"
                     and proxy is None
@@ -2063,19 +2063,10 @@ async def run_session(
                 watch_output = _auth_watch.should_watch()
                 _pipe = asyncio.subprocess.PIPE if watch_output else None
                 started_at = time.time()
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        bin_path, *child_args, env=env,
-                        stdout=_pipe, stderr=_pipe,
-                    )
-                except BaseException:
-                    if proxy is not None:
-                        await proxy.aclose()
-                    if mitm is not None:
-                        await mitm.aclose()
-                    if egress_proxy is not None:
-                        await egress_proxy.aclose()
-                    raise
+                proc = await asyncio.create_subprocess_exec(
+                    bin_path, *child_args, env=env,
+                    stdout=_pipe, stderr=_pipe,
+                )
                 meter = _start_usage(provider, run_args, session_dir=session_dir,
                                      pid=proc.pid, started_at=started_at)
 
@@ -2586,15 +2577,6 @@ async def run_session(
                     # Re-scrub after refresher & CredentialGuard have stopped so
                     # neither could have rewritten the file during shutdown.
                     _scrub_credentials(session_dir, provider)
-                    if proxy is not None:
-                        with suppress(Exception):
-                            await proxy.aclose()
-                    if mitm is not None:
-                        with suppress(Exception):
-                            await mitm.aclose()
-                    if egress_proxy is not None:
-                        with suppress(Exception):
-                            await egress_proxy.aclose()
             finally:
                 # Ensure the direct child has exited before removing its
                 # ephemeral `session_root` (handles abnormal unwind / cancel).
@@ -2610,11 +2592,22 @@ async def run_session(
                     except Exception:  # noqa: BLE001
                         pass
                 # Stop any transient Claude daemon + handed-off shells BEFORE
-                # committing or removing `session_root` (#251).
+                # closing local proxies (a backgrounded daemon inherits
+                # HTTPS_PROXY and holds tunnels open to `egress_proxy`) and
+                # BEFORE committing or removing `session_root` (#251).
                 if provider.name == "claude":
                     _cleanup_claude_transient_daemon(
                         bin_path, session_root, session_dir, slog=slog,
                     )
+                if proxy is not None:
+                    with suppress(Exception):
+                        await proxy.aclose()
+                if mitm is not None:
+                    with suppress(Exception):
+                        await mitm.aclose()
+                if egress_proxy is not None:
+                    with suppress(Exception):
+                        await egress_proxy.aclose()
                 _scrub_credentials(session_dir, provider)
                 # Inspect this process's private `session_dir` BEFORE merging
                 # into shared `home_dir` so concurrent `sp-claude` sessions in

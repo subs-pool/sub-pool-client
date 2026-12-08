@@ -83,6 +83,7 @@ SYNC_LOCALE_ENV_VAR = "SUB_POOL_EGRESS_SYNC_LOCALE"
 
 _HEADER_TIMEOUT_S = 10.0
 _CONNECT_TIMEOUT_S = 15.0
+_CLOSE_TIMEOUT_S = 2.0
 _HEADER_MAX_BYTES = 16 * 1024
 _PIPE_CHUNK_BYTES = 65536
 _MIN_POLL_INTERVAL_S = 0.05
@@ -484,23 +485,28 @@ async def _relay_bidirectional(
     """
     t_up = asyncio.create_task(_pipe(client_reader, up_writer))
     t_dn = asyncio.create_task(_pipe(up_reader, client_writer))
-    done, pending = await asyncio.wait(
-        (t_up, t_dn), return_when=asyncio.FIRST_COMPLETED,
-    )
-    if pending:
-        with suppress(asyncio.TimeoutError, TimeoutError):
-            await asyncio.wait_for(
-                asyncio.gather(*pending, return_exceptions=True),
-                timeout=drain_grace_s,
-            )
-        for t in pending:
+    try:
+        done, pending = await asyncio.wait(
+            (t_up, t_dn), return_when=asyncio.FIRST_COMPLETED,
+        )
+        if pending:
+            with suppress(asyncio.TimeoutError, TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=drain_grace_s,
+                )
+            for t in pending:
+                if not t.done():
+                    t.cancel()
+            with suppress(Exception):
+                await asyncio.gather(*pending, return_exceptions=True)
+        for t in done:
+            with suppress(Exception):
+                t.result()
+    finally:
+        for t in (t_up, t_dn):
             if not t.done():
                 t.cancel()
-        with suppress(Exception):
-            await asyncio.gather(*pending, return_exceptions=True)
-    for t in done:
-        with suppress(Exception):
-            t.result()
 
 
 async def _http_proxy_connect(
@@ -763,17 +769,32 @@ class LocalEgressProxy:
         self._port = int(sockname[1])
         return self.proxy_url
 
-    async def aclose(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            with suppress(Exception):
-                await self._server.wait_closed()
-            self._server = None
-        for t in list(self._tasks):
+    async def aclose(self, *, timeout: float = _CLOSE_TIMEOUT_S) -> None:
+        server = self._server
+        self._server = None
+        if server is not None:
+            server.close()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        tasks = list(self._tasks)
+        for t in tasks:
             t.cancel()
-        if self._tasks:
-            with suppress(Exception):
-                await asyncio.gather(*self._tasks, return_exceptions=True)
+        if tasks:
+            remaining = max(0.0, deadline - time.monotonic())
+            with suppress(asyncio.TimeoutError, TimeoutError, Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=remaining,
+                )
+        if server is not None:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=remaining)
+            except (asyncio.TimeoutError, TimeoutError):
+                if hasattr(server, "abort_clients"):
+                    with suppress(Exception):
+                        server.abort_clients()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.create_task(self._handle_client(reader, writer))
@@ -1070,9 +1091,10 @@ class LocalEgressProxy:
         finally:
             if up_writer is not None:
                 up_writer.close()
+            writer.close()
+            if up_writer is not None:
                 with suppress(Exception):
                     await up_writer.wait_closed()
-            writer.close()
             with suppress(Exception):
                 await writer.wait_closed()
 
