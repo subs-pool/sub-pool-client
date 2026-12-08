@@ -1744,8 +1744,23 @@ async def run_session(
                     and not _egress_proxy.egress_disabled_by_env(os.environ)
                     and _egress_proxy.is_valid_egress_payload(lease.get("egress"))
                 ):
+                    def _on_egress_tunnel_error(
+                        target_host: str, target_port: int, exc: Exception,
+                    ) -> None:
+                        slog.event(
+                            "egress_tunnel_error",
+                            host=target_host,
+                            port=target_port,
+                            **_session_log.error_fields(exc),
+                        )
+
                     egress_proxy = _egress_proxy.LocalEgressProxy(
-                        lease["egress"], ambient_env=os.environ,
+                        lease["egress"],
+                        ambient_env=os.environ,
+                        # Never spray stderr over an interactive TUI — record
+                        # failures in the structured session log instead.
+                        quiet_tunnel_errors=interactive and not verbose,
+                        on_tunnel_error=_on_egress_tunnel_error,
                     )
                     await egress_proxy.start()
                     env.update(egress_proxy.env_overrides(

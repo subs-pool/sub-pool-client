@@ -57,7 +57,7 @@ import signal
 import ssl
 import sys
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 
 log = logging.getLogger(__name__)
@@ -628,12 +628,16 @@ class LocalEgressProxy:
         ambient_env: Mapping[str, str] | None = None,
         ssl_context: ssl.SSLContext | None = None,
         passthrough: bool = False,
+        quiet_tunnel_errors: bool = False,
+        on_tunnel_error: Callable[[str, int, Exception], None] | None = None,
     ) -> None:
         src = os.environ if ambient_env is None else ambient_env
         self._ambient_https_proxy = (src.get("HTTPS_PROXY") or src.get("https_proxy") or "").strip()
         self._ambient_http_proxy = (src.get("HTTP_PROXY") or src.get("http_proxy") or "").strip()
         self._ambient_no_proxy = (src.get("NO_PROXY") or src.get("no_proxy") or "").strip()
         self._ssl_context = ssl_context
+        self._quiet_tunnel_errors = bool(quiet_tunnel_errors)
+        self._on_tunnel_error = on_tunnel_error
         self._local_secret = secrets.token_urlsafe(24)
         self._expected_auth = "Basic " + base64.b64encode(
             f"sp:{self._local_secret}".encode("utf-8"),
@@ -952,10 +956,19 @@ class LocalEgressProxy:
                             target_host, target_port,
                         )
                     except Exception as exc:  # noqa: BLE001
-                        log.warning(
-                            "egress tunnel failed (fail-closed) for %s:%d: %s",
-                            target_host, target_port, exc,
-                        )
+                        if self._on_tunnel_error is not None:
+                            with suppress(Exception):
+                                self._on_tunnel_error(target_host, target_port, exc)
+                        if self._quiet_tunnel_errors:
+                            log.debug(
+                                "egress tunnel failed (fail-closed) for %s:%d: %s",
+                                target_host, target_port, exc,
+                            )
+                        else:
+                            log.warning(
+                                "egress tunnel failed (fail-closed) for %s:%d: %s",
+                                target_host, target_port, exc,
+                            )
                         await _send_error(
                             writer, 502, "Bad Gateway",
                             "sub-pool egress gateway unavailable (fail-closed)",
