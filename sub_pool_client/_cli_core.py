@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -1017,8 +1018,266 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     os.replace(tmp, path)
 
 
+_SESSION_PID_FILENAME = ".sp-pid"
+# Only true daemon artifacts trigger `claude daemon stop --any`; `jobs/` is
+# created by ordinary in-session `run_in_background` tasks and stays isolated
+# in `CLAUDE.private_entries` without triggering daemon teardown.
+_CLAUDE_DAEMON_MARKERS = ("daemon", "daemon.lock", "daemon.status.json")
+
+
+def _safe_echo(message: str, *, err: bool = True) -> None:
+    """Write a status line without crashing if the controlling tty is already
+    gone (EIO / EPIPE on terminal close or SSH drop)."""
+    with suppress(OSError):
+        click.echo(message, err=err)
+
+
 def _is_per_session(name: str, provider: CliProvider) -> bool:
-    return name in provider.private_entries or name.startswith(provider.cred_skip_prefixes)
+    return (
+        name == _SESSION_PID_FILENAME
+        or name in provider.private_entries
+        or name.startswith(provider.cred_skip_prefixes)
+    )
+
+
+def _scrub_credentials(session_dir: Path, provider: CliProvider) -> None:
+    """Immediately delete the leased credential file (and any `.tmp` scratch)
+    so credentials never linger on disk if subsequent cleanup is interrupted."""
+    if not session_dir.exists():
+        return
+    with suppress(OSError):
+        (session_dir / provider.cred_filename).unlink(missing_ok=True)
+    with suppress(OSError):
+        for entry in session_dir.iterdir():
+            if entry.name.startswith(f"{provider.cred_filename}.tmp"):
+                with suppress(OSError):
+                    entry.unlink(missing_ok=True)
+
+
+def _write_session_pid(session_root: Path) -> None:
+    """Record owning wrapper PID inside `session_root` so a future startup can
+    safely sweep leftovers left by SIGKILL / power loss without touching live
+    sessions."""
+    pid_path = session_root / _SESSION_PID_FILENAME
+    try:
+        fd = os.open(str(pid_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"{os.getpid()}\n")
+    except OSError:
+        pass
+
+
+def _pid_is_dead(pid: int) -> bool:
+    if pid <= 1 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    return False
+
+
+def _sweep_stale_session_roots(
+    provider: CliProvider, *, tmp_root: Path | None = None,
+) -> int:
+    """Best-effort sweep of `$TMPDIR/sp-<provider>-*` dirs whose `.sp-pid`
+    owner is provably dead. Never touches directories owned by live PIDs or
+    without a `.sp-pid` marker."""
+    base = tmp_root if tmp_root is not None else Path(tempfile.gettempdir())
+    prefix = f"sp-{provider.name}-"
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    swept = 0
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith(prefix):
+            continue
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if not os.path.isdir(entry) or entry.is_symlink():
+            continue
+        if my_uid is not None and st.st_uid != my_uid:
+            continue
+        pid_file = entry / _SESSION_PID_FILENAME
+        if not pid_file.is_file() or pid_file.is_symlink():
+            continue
+        try:
+            owner_pid = int(pid_file.read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if not _pid_is_dead(owner_pid):
+            continue
+        session_dir = entry
+        if provider.home_overlay:
+            session_dir = entry.joinpath(*provider.home_overlay)
+        _scrub_credentials(session_dir, provider)
+        shutil.rmtree(entry, ignore_errors=True)
+        swept += 1
+    return swept
+
+
+def _iter_process_cmdlines() -> list[tuple[int, str]]:
+    """Return `(pid, cmdline)` pairs for running processes without 80-column
+    truncation: read `/proc/<pid>/cmdline` directly on Linux, and fall back to
+    `ps -ww -axo pid=,args=` on macOS / other POSIX platforms."""
+    if os.name != "posix":
+        return []
+    proc_root = Path("/proc")
+    if sys.platform.startswith("linux") and proc_root.is_dir():
+        out: list[tuple[int, str]] = []
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+            if cmdline:
+                out.append((int(entry.name), cmdline))
+        return out
+    try:
+        res = subprocess.run(
+            ["ps", "-ww", "-axo", "pid=,args="],
+            capture_output=True, text=True, timeout=2.0, check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    if res.returncode != 0:
+        return []
+    out = []
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        pid_s, _, cmdline = s.partition(" ")
+        if pid_s.isdigit():
+            out.append((int(pid_s), cmdline))
+    return out
+
+
+def _terminate_session_snapshot_shells(session_root: Path) -> int:
+    """Terminate any detached background shell processes handed off by Claude
+    Code's transient daemon whose command line references this session's
+    `shell-snapshots/` directory.
+
+    When a matched shell is its own process-group leader (`getpgid(pid) == pid`
+    and distinct from our own pgrp), signal the whole process group via
+    `os.killpg` so user commands running inside the handed-off shell (e.g. a
+    long-running `sleep`/rollout command) don't survive as `ppid=1` orphans.
+    """
+    if os.name != "posix":
+        return 0
+    needles = {f"{session_root}/shell-snapshots/"}
+    with suppress(OSError):
+        needles.add(f"{session_root.resolve()}/shell-snapshots/")
+    my_pid = os.getpid()
+    my_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else -1
+    targets: list[tuple[int, bool]] = []
+    for pid, cmdline in _iter_process_cmdlines():
+        if pid <= 1 or pid == my_pid:
+            continue
+        if any(n in cmdline for n in needles):
+            use_pg = False
+            if hasattr(os, "getpgid") and hasattr(os, "killpg"):
+                with suppress(OSError):
+                    pgid = os.getpgid(pid)
+                    use_pg = (pgid == pid and pgid != my_pgrp)
+            targets.append((pid, use_pg))
+    if not targets:
+        return 0
+    signalled: list[tuple[int, bool]] = []
+    for pid, use_pg in targets:
+        try:
+            if use_pg:
+                os.killpg(pid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+            signalled.append((pid, use_pg))
+        except OSError:
+            pass
+    if signalled:
+        time.sleep(0.25)
+        for pid, use_pg in signalled:
+            with suppress(OSError):
+                if use_pg:
+                    # Probe the whole group (`-pid`) so child commands still
+                    # running after the leader exited also receive SIGKILL.
+                    os.kill(-pid, 0)
+                    os.killpg(pid, signal.SIGKILL)
+                else:
+                    os.kill(pid, 0)
+                    os.kill(pid, signal.SIGKILL)
+    return len(signalled)
+
+
+def _daemon_stop_did_stop(res: subprocess.CompletedProcess[str] | None) -> bool:
+    if res is None or res.returncode != 0:
+        return False
+    out = f"{res.stdout or ''}\n{res.stderr or ''}".lower()
+    if "no daemon running" in out:
+        return False
+    return "stopped" in out or "ended" in out
+
+
+def _cleanup_claude_transient_daemon(
+    bin_path: str, session_root: Path, session_dir: Path, *,
+    slog: "_session_log.SessionLog | None" = None,
+) -> bool:
+    """Stop any Claude Code transient daemon bound to this ephemeral
+    `session_root` (e.g. from the exit menu's 'Move to background and exit')
+    and terminate leftover handed-off shells.
+
+    Must run BEFORE `commit_session_to_home()` and `_cleanup_session_root()`
+    because `claude daemon stop --any` recreates `.claude.json`/`daemon/`
+    under `CLAUDE_CONFIG_DIR`.
+    """
+    if not any((session_dir / m).exists() for m in _CLAUDE_DAEMON_MARKERS):
+        return False
+    stop_env = dict(os.environ)
+    stop_env["CLAUDE_CONFIG_DIR"] = str(session_root)
+    stop_res: subprocess.CompletedProcess[str] | None = None
+    with suppress(Exception):
+        stop_res = subprocess.run(
+            [bin_path, "daemon", "stop", "--any"],
+            env=stop_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    daemon_stopped = _daemon_stop_did_stop(stop_res)
+    killed_shells = _terminate_session_snapshot_shells(session_root)
+    if not daemon_stopped and killed_shells == 0:
+        return False
+    if slog is not None:
+        slog.event(
+            "claude_daemon_stopped",
+            daemon_stopped=daemon_stopped,
+            killed_shells=killed_shells,
+        )
+    _safe_echo(
+        "[sp-claude] backgrounded sessions aren't supported under sp-claude "
+        "(ephemeral credentials) and were stopped.",
+        err=True,
+    )
+    return True
 
 
 def _merge_into(src: Path, dst: Path) -> None:
@@ -1076,7 +1335,7 @@ def commit_session_to_home(
             return provider.commit_session(session_dir, home)
         except Exception as e:  # noqa: BLE001
             log.warning("session config commit failed for %s: %s", provider.name, e)
-            click.echo(
+            _safe_echo(
                 f"[sp-{provider.name}] warning: failed to save session config ({e})",
                 err=True,
             )
@@ -1113,7 +1372,7 @@ def _cleanup_session_root(
                 entry.unlink(missing_ok=True)
         except OSError:
             pass
-    click.echo(
+    _safe_echo(
         f"[sp-{provider.name}] warning: kept unsaved session config at {preserved}",
         err=True,
     )
@@ -1570,6 +1829,11 @@ async def run_session(
         cwd=_cwd(),
     )
     _sessions_on_start(provider.name)
+    _sweep_stale_session_roots(provider)
+    prev_sighup = None
+    if hasattr(signal, "SIGHUP"):
+        with suppress(ValueError, OSError):
+            prev_sighup = signal.getsignal(signal.SIGHUP)
     # Set once we hold a lease. The outer finally releases whatever it points
     # at by then (a swap may have advanced it), however the session ends —
     # including a failure before the child ever starts (e.g. a missing binary).
@@ -1641,12 +1905,14 @@ async def run_session(
             nonlocal usage, pending_cold_lease_outer
             lease = current["lease"]
             session_root = Path(tempfile.mkdtemp(prefix=f"sp-{provider.name}-"))
+            _write_session_pid(session_root)
             session_dir = session_root
             real_home = Path.home()
             overlay_since = time.time()
             ca_dir: Path | None = None
             observed_sid: str | None = known_session_id
             started_at = time.time()
+            proc: asyncio.subprocess.Process | None = None
             try:
                 if provider.home_overlay:
                     session_dir = build_home_overlay(
@@ -1866,7 +2132,7 @@ async def run_session(
                                 from_account=old_acct, to_account=new_acct,
                                 reason=_session_log.sample(reason_s),
                             )
-                            click.echo(
+                            _safe_echo(
                                 f"[sp-{provider.name}] switching account {old_acct} → {new_acct} "
                                 f"via clean restart ({reason_s})…",
                                 err=True,
@@ -1893,7 +2159,7 @@ async def run_session(
                             if not lease_ended_triggered:
                                 lease_ended_triggered = True
                                 slog.event("lease_ended", reason=_session_log.sample(reason_s))
-                                click.echo(
+                                _safe_echo(
                                     f"[sp-{provider.name}] lease ended on the pool ({reason_s}); "
                                     "mid-session swap is disabled (--no-swap / SUB_POOL_NO_SWAP) — "
                                     "stopping session.",
@@ -2242,7 +2508,7 @@ async def run_session(
                 def _on_key_rejected(status: int) -> None:
                     pool.on_key_rejected = None
                     slog.event("key_rejected", status=status)
-                    click.echo(
+                    _safe_echo(
                         f"[sp-{provider.name}] API key rejected by the pool "
                         f"({status}) — stopping lease maintenance. The session "
                         f"keeps its current credential until it expires; check "
@@ -2258,6 +2524,10 @@ async def run_session(
                     exit_code = await proc.wait()
                     slog.event("child_exit", code=exit_code,
                                duration_s=round(time.time() - started_at, 1))
+                    # Immediately scrub the leased credential file before any
+                    # terminal I/O or post-exit work so a dying tty / signal
+                    # cannot leave `.credentials.json` behind on disk (#254).
+                    _scrub_credentials(session_dir, provider)
                     if pumps:
                         with suppress(Exception):
                             await asyncio.wait_for(
@@ -2295,9 +2565,16 @@ async def run_session(
                             log.info("session usage: %d in / %d out tokens",
                                      usage["input_tokens"], usage["output_tokens"])
                 finally:
+                    # Keep SIGHUP neutralized through the entire cleanup and
+                    # lease-release phase so a closing terminal / SSH drop never
+                    # kills us mid-cleanup with SIG_DFL (#254).
+                    sighup_val = getattr(signal, "SIGHUP", None)
                     for sig in installed_signals:
                         with suppress(NotImplementedError, RuntimeError):
-                            loop.remove_signal_handler(sig)
+                            if sig == sighup_val:
+                                loop.add_signal_handler(sig, lambda: None)
+                            else:
+                                loop.remove_signal_handler(sig)
                     pool.on_key_rejected = None
                     refresher.cancel()
                     watcher.cancel()
@@ -2306,6 +2583,9 @@ async def run_session(
                     for t in (refresher, watcher, *aux):
                         with suppress(asyncio.CancelledError, Exception):
                             await t
+                    # Re-scrub after refresher & CredentialGuard have stopped so
+                    # neither could have rewritten the file during shutdown.
+                    _scrub_credentials(session_dir, provider)
                     if proxy is not None:
                         with suppress(Exception):
                             await proxy.aclose()
@@ -2316,6 +2596,26 @@ async def run_session(
                         with suppress(Exception):
                             await egress_proxy.aclose()
             finally:
+                # Ensure the direct child has exited before removing its
+                # ephemeral `session_root` (handles abnormal unwind / cancel).
+                if proc is not None and proc.returncode is None:
+                    _forward(proc, signal.SIGTERM)
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        with suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                        with suppress(Exception):
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                # Stop any transient Claude daemon + handed-off shells BEFORE
+                # committing or removing `session_root` (#251).
+                if provider.name == "claude":
+                    _cleanup_claude_transient_daemon(
+                        bin_path, session_root, session_dir, slog=slog,
+                    )
+                _scrub_credentials(session_dir, provider)
                 # Inspect this process's private `session_dir` BEFORE merging
                 # into shared `home_dir` so concurrent `sp-claude` sessions in
                 # the same repository never pick up each other's transcript.
@@ -2392,6 +2692,12 @@ async def run_session(
                 await skill_sync_task
         await pool.aclose()
         _session_log.CURRENT.reset(slog_token)
+        if hasattr(signal, "SIGHUP"):
+            with suppress(NotImplementedError, RuntimeError):
+                asyncio.get_running_loop().remove_signal_handler(signal.SIGHUP)
+            if prev_sighup is not None:
+                with suppress(ValueError, OSError):
+                    signal.signal(signal.SIGHUP, prev_sighup)
         if provider.name in _COLLECTED:
             _sessions.trigger_background_sync()
 

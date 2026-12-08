@@ -823,7 +823,19 @@ CLAUDE = CliProvider(
     config_dir_env="CLAUDE_CONFIG_DIR",
     cred_filename=".credentials.json",
     cred_skip_prefixes=(".credentials", ".claude.json"),
-    private_entries=("statsig", "telemetry", "cache"),
+    # Keep per-session caches and Claude Code's transient daemon/job state
+    # private so one session's daemon files never leak into `~/.sub-pool/claude-home/`.
+    private_entries=(
+        "statsig",
+        "telemetry",
+        "cache",
+        "daemon",
+        "jobs",
+        "daemon.lock",
+        "daemon.log",
+        "daemon.status.json",
+        "daemon.json",
+    ),
     home_subdir="claude-home",
     bypass_env_vars=CLAUDE_BYPASS_ENV_VARS,
     lease_body_extras={},
