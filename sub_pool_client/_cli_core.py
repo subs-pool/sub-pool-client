@@ -23,6 +23,7 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import click
 import httpx
@@ -1473,10 +1474,34 @@ class PoolHTTP:
         # Ask for accounts an operator marked degraded (upstream throttling)
         # too, on the first lease and every swap. `--allow-degraded`.
         self._allow_degraded = allow_degraded
+        client_kwargs: dict[str, Any] = {}
+        raw_env = os.environ
+        if (
+            raw_env.get(_egress_proxy.AMBIENT_PROXY_SAVED_ENV_VAR) == "1"
+            or any(
+                _egress_proxy.is_sp_local_egress_proxy(raw_env.get(k))
+                for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+            )
+        ):
+            clean_env = _egress_proxy.strip_nested_egress_proxy_env(raw_env)
+            parts = urlsplit(cfg.pool_url)
+            scheme = (parts.scheme or "https").lower()
+            host = parts.hostname or ""
+            no_proxy = clean_env.get("NO_PROXY") or clean_env.get("no_proxy") or ""
+            if not _egress_proxy.host_in_no_proxy(host, no_proxy):
+                amb = (
+                    (clean_env.get("HTTPS_PROXY") or clean_env.get("https_proxy") or "")
+                    if scheme == "https"
+                    else (clean_env.get("HTTP_PROXY") or clean_env.get("http_proxy") or "")
+                ).strip()
+                if amb:
+                    client_kwargs["proxy"] = amb
+            client_kwargs["trust_env"] = False
         self._client = httpx.AsyncClient(
             base_url=cfg.pool_url,
             headers={"Authorization": f"Bearer {cfg.api_key}", **client_headers(kind)},
             timeout=httpx.Timeout(30.0, connect=10.0),
+            **client_kwargs,
         )
         # Covers the initial lease and every swap; see LeaseRequestId.
         self._lease_rid = LeaseRequestId()
@@ -1925,7 +1950,7 @@ async def run_session(
                     session_dir / provider.cred_filename, lease,
                 )
 
-                env = without_pool_env(os.environ)
+                env = _egress_proxy.strip_nested_egress_proxy_env(without_pool_env(os.environ))
                 if provider.config_dir_env is not None:
                     env[provider.config_dir_env] = str(session_root)
                 for k in provider.bypass_env_vars:

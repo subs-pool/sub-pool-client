@@ -80,6 +80,10 @@ NO_EGRESS_ENV_VAR = "SUB_POOL_NO_EGRESS"
 HARBOR_ENV_VAR = "SUB_POOL_HARBOR"
 SYNC_TZ_ENV_VAR = "SUB_POOL_EGRESS_SYNC_TZ"
 SYNC_LOCALE_ENV_VAR = "SUB_POOL_EGRESS_SYNC_LOCALE"
+AMBIENT_PROXY_SAVED_ENV_VAR = "SUB_POOL_AMBIENT_PROXY_SAVED"
+AMBIENT_HTTPS_PROXY_ENV_VAR = "SUB_POOL_AMBIENT_HTTPS_PROXY"
+AMBIENT_HTTP_PROXY_ENV_VAR = "SUB_POOL_AMBIENT_HTTP_PROXY"
+AMBIENT_NO_PROXY_ENV_VAR = "SUB_POOL_AMBIENT_NO_PROXY"
 
 _HEADER_TIMEOUT_S = 10.0
 _CONNECT_TIMEOUT_S = 15.0
@@ -231,6 +235,73 @@ def egress_disabled_by_env(env: Mapping[str, str] | None = None) -> bool:
     src = os.environ if env is None else env
     raw = (src.get(NO_EGRESS_ENV_VAR) or "").strip().lower()
     return raw in ("1", "true", "yes", "on")
+
+
+def is_sp_local_egress_proxy(proxy_url: str | None) -> bool:
+    """True when `proxy_url` matches a loopback `LocalEgressProxy` URL
+    (`http://sp:<token>@127.0.0.1:<port>` or `localhost` / `[::1]`) created by
+    an enclosing `sp-claude` or `sp-egress-sidecar` process."""
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return False
+    parts = urlsplit(raw)
+    if (parts.scheme or "").lower() != "http":
+        return False
+    if (parts.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    if not parts.port:
+        return False
+    return parts.username == "sp" and bool(parts.password)
+
+
+def strip_nested_egress_proxy_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of `env` with any enclosing `sp-claude` loopback
+    `LocalEgressProxy` stripped and the host's real ambient proxy restored.
+
+    When an outer `sp-claude` invokes a nested `sp-claude -p` (or `sp-codex`),
+    the inner process would otherwise inherit `HTTPS_PROXY=http://sp:...@127.0.0.1:N`
+    and chain through (or leak onto) the outer session's proxy and account IP.
+    """
+    out = dict(env)
+    saved = out.get(AMBIENT_PROXY_SAVED_ENV_VAR) == "1"
+    has_outer_proxy = any(
+        is_sp_local_egress_proxy(out.get(k))
+        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    )
+    if not saved and not has_outer_proxy:
+        return out
+
+    amb_https = (out.get(AMBIENT_HTTPS_PROXY_ENV_VAR) or "").strip()
+    amb_http = (out.get(AMBIENT_HTTP_PROXY_ENV_VAR) or "").strip()
+    amb_no_proxy = (out.get(AMBIENT_NO_PROXY_ENV_VAR) or "").strip()
+
+    for k in (
+        AMBIENT_PROXY_SAVED_ENV_VAR,
+        AMBIENT_HTTPS_PROXY_ENV_VAR,
+        AMBIENT_HTTP_PROXY_ENV_VAR,
+        AMBIENT_NO_PROXY_ENV_VAR,
+    ):
+        out.pop(k, None)
+
+    for k in ("HTTPS_PROXY", "https_proxy"):
+        if saved or is_sp_local_egress_proxy(out.get(k)):
+            if amb_https and not is_sp_local_egress_proxy(amb_https):
+                out[k] = amb_https
+            else:
+                out.pop(k, None)
+    for k in ("HTTP_PROXY", "http_proxy"):
+        if saved or is_sp_local_egress_proxy(out.get(k)):
+            if amb_http and not is_sp_local_egress_proxy(amb_http):
+                out[k] = amb_http
+            else:
+                out.pop(k, None)
+    if saved:
+        for k in ("NO_PROXY", "no_proxy"):
+            if amb_no_proxy:
+                out[k] = amb_no_proxy
+            else:
+                out.pop(k, None)
+    return out
 
 
 def should_sync_tz(env: Mapping[str, str] | None = None) -> bool:
@@ -637,7 +708,7 @@ class LocalEgressProxy:
         quiet_tunnel_errors: bool = False,
         on_tunnel_error: Callable[[str, int, Exception], None] | None = None,
     ) -> None:
-        src = os.environ if ambient_env is None else ambient_env
+        src = strip_nested_egress_proxy_env(os.environ if ambient_env is None else ambient_env)
         self._ambient_https_proxy = (src.get("HTTPS_PROXY") or src.get("https_proxy") or "").strip()
         self._ambient_http_proxy = (src.get("HTTP_PROXY") or src.get("http_proxy") or "").strip()
         self._ambient_no_proxy = (src.get("NO_PROXY") or src.get("no_proxy") or "").strip()
@@ -732,7 +803,8 @@ class LocalEgressProxy:
     ) -> dict[str, str]:
         if not self._port:
             raise RuntimeError("LocalEgressProxy.start() must be called before env_overrides()")
-        raw_no_proxy = existing_env.get("NO_PROXY") or existing_env.get("no_proxy")
+        clean_existing = strip_nested_egress_proxy_env(existing_env)
+        raw_no_proxy = clean_existing.get("NO_PROXY") or clean_existing.get("no_proxy")
         no_proxy = merge_no_proxy(strip_egress_from_no_proxy(raw_no_proxy, self._domains))
         out = {
             "HTTPS_PROXY": self.proxy_url,
@@ -743,6 +815,10 @@ class LocalEgressProxy:
             "all_proxy": "",
             "NO_PROXY": no_proxy,
             "no_proxy": no_proxy,
+            AMBIENT_PROXY_SAVED_ENV_VAR: "1",
+            AMBIENT_HTTPS_PROXY_ENV_VAR: self._ambient_https_proxy,
+            AMBIENT_HTTP_PROXY_ENV_VAR: self._ambient_http_proxy,
+            AMBIENT_NO_PROXY_ENV_VAR: self._ambient_no_proxy,
         }
         if sync_tz and self._tz:
             out["TZ"] = self._tz
@@ -797,12 +873,19 @@ class LocalEgressProxy:
                 pass
 
     def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._server is None:
+            writer.close()
+            return
         task = asyncio.create_task(self._handle_client(reader, writer))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
     def _is_self_proxy(self, proxy_url: str) -> bool:
-        if not proxy_url or not self._port:
+        if not proxy_url:
+            return False
+        if is_sp_local_egress_proxy(proxy_url):
+            return True
+        if not self._port:
             return False
         parts = urlsplit(proxy_url)
         return (parts.hostname or "") in ("127.0.0.1", "localhost", "::1", self._host) and parts.port == self._port
