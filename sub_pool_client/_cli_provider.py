@@ -601,6 +601,35 @@ def _antigravity_needs_proxy(path: Path, lease: dict) -> None:
     raise RuntimeError("sp-antigravity writes its token file through the proxy")
 
 
+# Where agy keeps conversation state, per conversation id (seen on agy
+# 1.5.21). Each must already exist in the persistent home so the session
+# gets a symlink to it: one agy creates itself lands in the throwaway
+# session dir instead, and a crash before the exit commit loses it.
+_AGY_STATE_DIRS = ("conversations", "brain", "annotations", "implicit")
+# Files agy only ever appends to (same inode, earlier bytes untouched), so a
+# symlink survives and concurrent sessions share one log, as agy does
+# natively. Without one in home at session start, each session keeps its own
+# copy and the exit commit can keep only one of them. (Files agy saves by
+# atomic rename — settings.json, jetbox_summaries_proto.pb — gain nothing
+# from this; `commit_session_to_home` handles those.)
+_AGY_APPEND_FILES = ("history.jsonl",)
+
+
+def _seed_antigravity_home(home: Path) -> None:
+    for name in _AGY_STATE_DIRS:
+        try:
+            (home / name).mkdir(exist_ok=True)
+        except OSError:
+            pass  # e.g. a file by that name: agy will complain, not us
+    for name in _AGY_APPEND_FILES:
+        # Create only: touching an existing log would bump its mtime, which
+        # `commit_session_to_home` compares against.
+        try:
+            os.close(os.open(str(home / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except OSError:
+            pass
+
+
 # How far ahead the placeholder claims to expire. agy refreshes ~5 min before
 # expiry and, with no refresh_token, would then drop the session — so it must
 # never get close. Verified on agy 1.5.21 (Linux and macOS) with +30 days.
@@ -943,6 +972,7 @@ ANTIGRAVITY = CliProvider(
     bypass_env_vars=("AGY_ADC_AUTH", "AGY_ACCOUNT", "AGY_CA_CERT"),
     lease_body_extras={"provider": "antigravity"},
     write_credentials=_antigravity_needs_proxy,
+    init_home=_seed_antigravity_home,
     mitm=MitmSpec(write_placeholder=_write_agy_placeholder, env_for=_agy_env),
     resolve_bin=_resolve_agy,
 )

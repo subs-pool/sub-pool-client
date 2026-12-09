@@ -1020,6 +1020,11 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
 
 
 _SESSION_PID_FILENAME = ".sp-pid"
+# JSON beside `.sp-pid`: what the startup sweep needs to rescue a dead
+# session safely — the homes it committed to, when it started, and the
+# child's PID (see `_write_session_meta`). Kept apart from `.sp-pid`, whose
+# bare-PID format older clients parse.
+_SESSION_META_FILENAME = ".sp-session"
 # Only true daemon artifacts trigger `claude daemon stop --any`; `jobs/` is
 # created by ordinary in-session `run_in_background` tasks and stays isolated
 # in `CLAUDE.private_entries` without triggering daemon teardown.
@@ -1033,9 +1038,15 @@ def _safe_echo(message: str, *, err: bool = True) -> None:
         click.echo(message, err=err)
 
 
+def _is_session_marker(name: str) -> bool:
+    """`.sp-pid` / `.sp-session` (and the latter's `.tmp` scratch): ours,
+    never the CLI's, so never symlinked from or committed to any home."""
+    return name == _SESSION_PID_FILENAME or name.startswith(_SESSION_META_FILENAME)
+
+
 def _is_per_session(name: str, provider: CliProvider) -> bool:
     return (
-        name == _SESSION_PID_FILENAME
+        _is_session_marker(name)
         or name in provider.private_entries
         or name.startswith(provider.cred_skip_prefixes)
     )
@@ -1069,6 +1080,22 @@ def _write_session_pid(session_root: Path) -> None:
         pass
 
 
+def _write_session_meta(session_root: Path, meta: dict) -> None:
+    with suppress(OSError):
+        _atomic_write_json(session_root / _SESSION_META_FILENAME, meta)
+
+
+def _read_session_meta(session_root: Path) -> dict:
+    path = session_root / _SESSION_META_FILENAME
+    try:
+        if path.is_symlink():
+            return {}
+        meta = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
 def _pid_is_dead(pid: int) -> bool:
     if pid <= 1 or pid == os.getpid():
         return False
@@ -1084,11 +1111,26 @@ def _pid_is_dead(pid: int) -> bool:
 
 
 def _sweep_stale_session_roots(
-    provider: CliProvider, *, tmp_root: Path | None = None,
+    provider: CliProvider, *, home: Path | None = None,
+    real_home: Path | None = None, tmp_root: Path | None = None,
 ) -> int:
     """Best-effort sweep of `$TMPDIR/sp-<provider>-*` dirs whose `.sp-pid`
     owner is provably dead. Never touches directories owned by live PIDs or
-    without a `.sp-pid` marker."""
+    without a `.sp-pid` marker.
+
+    With `home` given, what the dead session left behind (a SIGKILL or power
+    loss skips the normal exit commit) is first handed back to `home` (and,
+    for a `home_overlay` provider, to `real_home`) the way a normal exit
+    would, so a crash doesn't cost the session's conversations. Only when its
+    `.sp-session` says it committed to these same homes; a root without one
+    (older client) is just deleted. The provider's `commit_session` hook is
+    not run: it diffs against a base held in the dead process's memory.
+
+    A root whose CLI child outlived the wrapper (`kill -9` of the wrapper
+    alone) is still in use and left alone. A dead root is claimed by renaming
+    it first, so two sessions starting at once never rescue the same one.
+    """
+    real_home = real_home if real_home is not None else Path.home()
     base = tmp_root if tmp_root is not None else Path(tempfile.gettempdir())
     prefix = f"sp-{provider.name}-"
     my_uid = os.getuid() if hasattr(os, "getuid") else None
@@ -1117,11 +1159,30 @@ def _sweep_stale_session_roots(
             continue
         if not _pid_is_dead(owner_pid):
             continue
-        session_dir = entry
+        meta = _read_session_meta(entry)
+        child_pid = meta.get("child_pid")
+        if isinstance(child_pid, int) and not _pid_is_dead(child_pid):
+            continue
+        claimed = entry.with_name(f"{entry.name}.swept-{os.getpid()}")
+        try:
+            os.rename(entry, claimed)
+        except OSError:
+            continue  # another session claimed it first
+        session_dir = claimed
         if provider.home_overlay:
-            session_dir = entry.joinpath(*provider.home_overlay)
+            session_dir = claimed.joinpath(*provider.home_overlay)
         _scrub_credentials(session_dir, provider)
-        shutil.rmtree(entry, ignore_errors=True)
+        started = meta.get("started")
+        if (home is not None and isinstance(started, (int, float))
+                and meta.get("home") == str(home)):
+            with suppress(Exception):
+                commit_session_to_home(
+                    session_dir, home, provider, since=float(started), run_hook=False)
+            if provider.home_overlay and meta.get("real_home") == str(real_home):
+                with suppress(Exception):
+                    commit_home_overlay(
+                        claimed, real_home, provider.home_overlay, float(started))
+        shutil.rmtree(claimed, ignore_errors=True)
         swept += 1
     return swept
 
@@ -1281,34 +1342,79 @@ def _cleanup_claude_transient_daemon(
     return True
 
 
-def _merge_into(src: Path, dst: Path) -> None:
-    """Recursively copy entries from `src` into `dst`. Existing entries
-    in `dst` always win — a concurrent session may have already
-    committed its own copy.
+def _session_copy_wins(entry: Path, dst: Path, since: float | None) -> bool:
+    """`entry` (a session's copy) should replace the existing file `dst`: the
+    session wrote it (mtime >= `since`, the session's start) and nothing has
+    changed `dst` since the session started. Catches a CLI that saves by
+    atomic rename, which swaps our symlink for a regular file and strands
+    every later write in the session dir. When `dst` did change meanwhile
+    (another session committed or wrote through its symlink), `dst` wins:
+    the session's copy never saw that change. ctime, not mtime, for `dst`:
+    `copy2` keeps the source's mtime, so only ctime dates the commit."""
+    if since is None or entry.is_symlink():
+        return False
+    try:
+        if not (entry.is_file() and dst.is_file()):
+            return False
+        e, d = entry.stat(), dst.stat()
+    except OSError:
+        return False
+    return e.st_mtime >= since and max(d.st_ctime, d.st_mtime) < since
+
+
+def _replace_copy(src: Path, dst: Path) -> None:
+    """Copy `src` to `dst` by temp file + rename, so a live session reading
+    `dst` through its symlink never sees it torn or empty."""
+    tmp = dst.with_name(f".{dst.name}.sp-commit-{os.getpid()}")
+    try:
+        shutil.copy2(src, tmp, follow_symlinks=True)
+        os.replace(tmp, dst)
+    except BaseException:
+        with suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _commit_file(entry: Path, dst: Path, since: float | None) -> None:
+    """Hand one session file to the shared home: when home lacks it, or per
+    `_session_copy_wins`. A symlink in home is never replaced."""
+    if dst.is_symlink():
+        return
+    if dst.exists() and not _session_copy_wins(entry, dst, since):
+        return
+    _replace_copy(entry, dst)
+
+
+def _merge_into(src: Path, dst: Path, since: float | None = None) -> None:
+    """Recursively copy entries from `src` into `dst`. An entry already in
+    `dst` wins (a concurrent session may have committed its own copy) unless
+    `_session_copy_wins`.
     """
     dst.mkdir(parents=True, exist_ok=True)
     for entry in src.iterdir():
         d = dst / entry.name
         if entry.is_dir() and not entry.is_symlink():
-            _merge_into(entry, d)
-            continue
-        if d.exists() or d.is_symlink():
+            _merge_into(entry, d, since)
             continue
         try:
-            shutil.copy2(entry, d, follow_symlinks=True)
+            _commit_file(entry, d, since)
         except Exception:  # noqa: BLE001
             pass
 
 
 def commit_session_to_home(
-    session_dir: Path, home: Path, provider: CliProvider,
+    session_dir: Path, home: Path, provider: CliProvider, *,
+    since: float | None = None, run_hook: bool = True,
 ) -> Path | None:
     """Persist anything the spawned CLI wrote into `session_dir` back
     into the persistent `home`.
 
     Entries that are symlinks pointed at `home` already routed writes
     there; nothing to do. Entries matching `cred_skip_prefixes` are
-    per-session and must never leak (would persist a stale token).
+    per-session and must never leak (would persist a stale token). A file
+    `home` already has is replaced only per `_session_copy_wins` (`since` is
+    the session's start), e.g. one the CLI saved by atomic rename, which
+    broke our symlink. `run_hook=False` skips `provider.commit_session`.
 
     Best-effort — IO failures suppressed; shutdown must remain
     unblockable. Returns a `Path` inside `session_dir` to preserve for user
@@ -1326,12 +1432,12 @@ def commit_session_to_home(
         dst = home / entry.name
         try:
             if entry.is_dir():
-                _merge_into(entry, dst)
-            elif not dst.exists():
-                shutil.copy2(entry, dst, follow_symlinks=True)
+                _merge_into(entry, dst, since)
+            else:
+                _commit_file(entry, dst, since)
         except Exception:  # noqa: BLE001
             pass
-    if provider.commit_session is not None:
+    if run_hook and provider.commit_session is not None:
         try:
             return provider.commit_session(session_dir, home)
         except Exception as e:  # noqa: BLE001
@@ -1423,7 +1529,10 @@ def build_home_overlay(root: Path, real_home: Path, subpath: tuple[str, ...]) ->
     for part in subpath:
         if real.is_dir():
             for entry in real.iterdir():
-                if entry.name != part:
+                # `root` already holds the session's own markers; a stray
+                # `.sp-pid` in the real HOME (leaked by an older client) must
+                # not collide with it.
+                if entry.name != part and not _is_session_marker(entry.name):
                     os.symlink(entry, cur / entry.name)
         cur = cur / part
         cur.mkdir(mode=0o700)
@@ -1439,22 +1548,24 @@ def commit_home_overlay(
     Writes through a symlink already landed there. What's left: entries it
     created (moved over when the real HOME has no such name) and files it
     replaced rather than edited in place, e.g. by an atomic rename, which
-    turns our symlink into a regular file (copied over when changed during
-    the session). Best-effort, like `commit_session_to_home`.
+    turns our symlink into a regular file (copied over per
+    `_session_copy_wins`: never over a file that changed in the real HOME
+    since the session started). Best-effort, like `commit_session_to_home`.
     """
     cur, real = root, real_home
     for part in subpath:
         if not cur.is_dir():
             return
         for entry in cur.iterdir():
-            if entry.name == part or entry.is_symlink():
+            if entry.name == part or _is_session_marker(entry.name) or entry.is_symlink():
                 continue
             dst = real / entry.name
             try:
                 if not dst.exists() and not dst.is_symlink():
                     shutil.move(str(entry), str(dst))
-                elif (entry.is_file() and dst.is_file()
-                        and entry.stat().st_mtime >= since):
+                elif _session_copy_wins(entry, dst, since):
+                    # In place: the real HOME's file may be a user's symlink
+                    # into a dotfiles repo, which a rename would replace.
                     shutil.copy2(entry, dst)
             except Exception:  # noqa: BLE001
                 pass
@@ -1794,6 +1905,9 @@ async def run_session(
             return 2
     chosen_account = account or cfg.default_account_for(provider)
     home_dir = SP_ROOT / provider.home_subdir
+    # Before the preflight: a crashed session's rescued settings must be
+    # checked like any other.
+    _sweep_stale_session_roots(provider, home=home_dir)
     if provider.check_local_config is not None:
         config_err = provider.check_local_config(home_dir, tuple(prompt_args))
         if config_err:
@@ -1854,7 +1968,6 @@ async def run_session(
         cwd=_cwd(),
     )
     _sessions_on_start(provider.name)
-    _sweep_stale_session_roots(provider)
     prev_sighup = None
     if hasattr(signal, "SIGHUP"):
         with suppress(ValueError, OSError):
@@ -1933,7 +2046,13 @@ async def run_session(
             _write_session_pid(session_root)
             session_dir = session_root
             real_home = Path.home()
-            overlay_since = time.time()
+            # Session start, for the exit commits (see commit_session_to_home).
+            session_since = time.time()
+            session_meta: dict[str, Any] = {
+                "home": str(home_dir), "real_home": str(real_home),
+                "started": session_since,
+            }
+            _write_session_meta(session_root, session_meta)
             ca_dir: Path | None = None
             observed_sid: str | None = known_session_id
             started_at = time.time()
@@ -2092,6 +2211,8 @@ async def run_session(
                     bin_path, *child_args, env=env,
                     stdout=_pipe, stderr=_pipe,
                 )
+                session_meta["child_pid"] = proc.pid
+                _write_session_meta(session_root, session_meta)
                 meter = _start_usage(provider, run_args, session_dir=session_dir,
                                      pid=proc.pid, started_at=started_at)
 
@@ -2648,11 +2769,12 @@ async def run_session(
                         )
                 preserved: Path | None = None
                 with suppress(Exception):
-                    preserved = commit_session_to_home(session_dir, home_dir, provider)
+                    preserved = commit_session_to_home(
+                        session_dir, home_dir, provider, since=session_since)
                 if provider.home_overlay:
                     with suppress(Exception):
                         commit_home_overlay(session_root, real_home,
-                                            provider.home_overlay, overlay_since)
+                                            provider.home_overlay, session_since)
                 _cleanup_session_root(session_root, session_dir, provider, preserved)
                 if ca_dir is not None:
                     shutil.rmtree(ca_dir, ignore_errors=True)
