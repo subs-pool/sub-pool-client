@@ -33,6 +33,7 @@ import asyncio
 import contextlib
 import fcntl
 import hashlib
+import tempfile
 import json
 import logging
 import os
@@ -182,6 +183,12 @@ CLAUDE_SETTINGS_CONFLICT_VARS = (
     "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
 )
+# Proxy keys inside `settings*.json` `env` only conflict when an account's
+# egress proxy sidecar is active (so unbound accounts and benign
+# `NO_PROXY=localhost` settings continue to work normally).
+CLAUDE_SETTINGS_EGRESS_PROXY_VARS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+)
 
 
 _ALL_SETTING_SOURCES = frozenset({"user", "project", "local"})
@@ -228,17 +235,41 @@ def parse_claude_cli_settings_args(
     return explicit, sources
 
 
-def _conflicting_env_keys(data: Any) -> list[str]:
+def _no_proxy_bypasses_egress(raw_no_proxy: Any, domains: tuple[str, ...] | list[str] | None = None) -> bool:
+    if not isinstance(raw_no_proxy, str) or not raw_no_proxy.strip():
+        return False
+    from sub_pool_client import egress_sidecar
+    doms = tuple(domains) if domains else egress_sidecar.DEFAULT_EGRESS_DOMAINS
+    stripped = egress_sidecar.strip_egress_from_no_proxy(raw_no_proxy, doms)
+    orig_items = [x.strip().lower() for x in raw_no_proxy.split(",") if x.strip()]
+    kept_items = [x.strip().lower() for x in stripped.split(",") if x.strip()]
+    return len(kept_items) < len(orig_items)
+
+
+def _conflicting_env_keys(
+    data: Any,
+    *,
+    check_egress_proxy: bool = False,
+    egress_domains: tuple[str, ...] | list[str] | None = None,
+) -> list[str]:
     if not isinstance(data, dict):
         return []
     env = data.get("env")
     if not isinstance(env, dict):
         return []
-    conflict_set = frozenset(CLAUDE_SETTINGS_CONFLICT_VARS)
-    return sorted({
-        k.upper() for k, v in env.items()
-        if isinstance(k, str) and k.upper() in conflict_set and v
-    })
+    conflict_set = set(CLAUDE_SETTINGS_CONFLICT_VARS)
+    if check_egress_proxy:
+        conflict_set.update(CLAUDE_SETTINGS_EGRESS_PROXY_VARS)
+    found: set[str] = set()
+    for k, v in env.items():
+        if not isinstance(k, str) or not v:
+            continue
+        ku = k.upper()
+        if ku in conflict_set:
+            found.add(ku)
+        elif check_egress_proxy and ku == "NO_PROXY" and _no_proxy_bypasses_egress(v, egress_domains):
+            found.add(ku)
+    return sorted(found)
 
 
 def check_claude_settings_conflicts(
@@ -247,6 +278,8 @@ def check_claude_settings_conflicts(
     cwd: Path | None = None,
     setting_sources: Any = None,
     explicit_settings: tuple[str, ...] | list[str] = (),
+    check_egress_proxy: bool = False,
+    egress_domains: tuple[str, ...] | list[str] | None = None,
 ) -> str | None:
     """Return an error message if any Claude settings loaded for this session
     define a conflicting endpoint or credential override in `env` (never
@@ -285,7 +318,11 @@ def check_claude_settings_conflicts(
             data = json.loads(p.read_text())
         except (OSError, ValueError):
             return
-        found = _conflicting_env_keys(data)
+        found = _conflicting_env_keys(
+            data,
+            check_egress_proxy=check_egress_proxy,
+            egress_domains=egress_domains,
+        )
         if found:
             hits.append(f"{p} ({', '.join(found)})")
 
@@ -306,7 +343,11 @@ def check_claude_settings_conflicts(
                 pass
             else:
                 parsed_inline = True
-                found = _conflicting_env_keys(data)
+                found = _conflicting_env_keys(
+                    data,
+                    check_egress_proxy=check_egress_proxy,
+                    egress_domains=egress_domains,
+                )
                 if found:
                     hits.append(f"explicit --settings ({', '.join(found)})")
         if not parsed_inline:
@@ -753,10 +794,11 @@ def write_credentials(dir_: Path, bundle: dict) -> None:
     """Atomic .credentials.json write in the CLI's expected schema,
     0600 perms. `bundle` is our flat snake_case shape."""
     p = dir_ / ".credentials.json"
-    tmp = p.with_suffix(p.suffix + ".tmp")
     cli_payload = bundle_to_cli_schema(bundle)
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dir_), prefix=".credentials.json.")
+    tmp = Path(tmp_name)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(cli_payload, f, indent=2)
     except BaseException:
@@ -771,9 +813,57 @@ def write_credentials(dir_: Path, bundle: dict) -> None:
 # Claude Code validates `.claude.json`'s `userID` and `machineID` against
 # `/^[0-9a-f]{64}$/` and generates fresh random IDs when missing or malformed.
 CLAUDE_CLIENT_ID_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-# Keys in `.claude.json` that belong to one leased account and must never be
-# shared across accounts via `~/.sub-pool/claude-home/.claude.json`.
-CLAUDE_ACCOUNT_KEYS = ("userID", "machineID", "oauthAccount")
+# Keys in `.claude.json` that belong to one leased account (or carry cross-account
+# installation/telemetry/org fingerprint caches) and must never be shared across
+# accounts via `~/.sub-pool/claude-home/.claude.json`.
+CLAUDE_ACCOUNT_KEYS = (
+    "userID",
+    "machineID",
+    "oauthAccount",
+    "anonymousId",
+    "firstStartTime",
+    "numStartups",
+    "cachedStatsigGates",
+    "cachedDynamicConfigs",
+    "cachedGrowthBookFeatures",
+    "s1mAccessCache",
+    "groveConfigCache",
+    "passesEligibilityCache",
+    "clientDataCache",
+    "hasAvailableSubscription",
+    "hasExtraUsageEnabled",
+    "cachedExtraUsageDisabledReason",
+    "feedbackSurveyState",
+)
+_CLAUDE_PROJECT_EPHEMERAL_KEYS = (
+    "lastSessionId",
+    "lastCost",
+    "lastAPIDuration",
+    "lastToolDuration",
+    "lastDuration",
+    "lastLinesAdded",
+    "lastLinesRemoved",
+    "lastTotalInputTokens",
+    "lastTotalOutputTokens",
+    "lastTotalCacheCreationInputTokens",
+    "lastTotalCacheReadInputTokens",
+    "lastTotalWebSearchRequests",
+    "lastModelUsage",
+)
+
+
+def _strip_claude_account_caches(data: dict) -> None:
+    """Remove account/org/telemetry/session caches in-place while preserving
+    user preferences (theme, onboarding, mcpServers, project allowedTools)."""
+    for k in CLAUDE_ACCOUNT_KEYS:
+        if k not in ("userID", "machineID"):
+            data.pop(k, None)
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        for entry in projects.values():
+            if isinstance(entry, dict):
+                for pk in _CLAUDE_PROJECT_EPHEMERAL_KEYS:
+                    entry.pop(pk, None)
 
 
 def claude_client_ids_from_lease(lease: dict) -> tuple[str | None, str | None]:
@@ -842,7 +932,7 @@ def sync_claude_config(dir_: Path, lease: dict, *, account_changed: bool = False
         if ids_match and not account_changed and not is_link:
             return False
         if account_changed or not ids_match:
-            data.pop("oauthAccount", None)
+            _strip_claude_account_caches(data)
     if account_changed:
         if uid is None:
             data.pop("userID", None)
@@ -1111,9 +1201,16 @@ _RATE_LIMIT_OR_AUTH_RE = re.compile(
 )
 
 
+_OVERLOADED_RE = re.compile(r"(?:\b529\b|overloaded_error|\boverloaded\b)", re.IGNORECASE)
+
+
 def looks_like_rate_limit_or_auth_error(text: str | None) -> bool:
     """True when an upstream/CLI error text indicates rate-limit, quota, or auth failure."""
-    return bool(text and _RATE_LIMIT_OR_AUTH_RE.search(text))
+    if not text:
+        return False
+    if _OVERLOADED_RE.search(text) and "rate" not in text.lower() and "429" not in text and "401" not in text:
+        return False
+    return bool(_RATE_LIMIT_OR_AUTH_RE.search(text))
 
 
 def extract_session_id_from_line(line: str) -> str | None:
@@ -1153,6 +1250,57 @@ def extract_cli_resume_session_id(args: tuple[str, ...]) -> str | None:
                     return cand
         i += 1
     return None
+
+
+def extract_cli_session_id(args: tuple[str, ...]) -> str | None:
+    """Return an explicit `--resume <id>`, `-r <id>`, or `--session-id <id>`
+    value from Claude CLI args, if any."""
+    resumed = extract_cli_resume_session_id(args)
+    if resumed is not None:
+        return resumed
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok == "--session-id":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                cand = args[i + 1].strip()
+                if _SESSION_ID_RE.match(cand):
+                    return cand
+            i += 2
+            continue
+        if tok.startswith("--session-id="):
+            cand = tok[len("--session-id="):].strip()
+            if _SESSION_ID_RE.match(cand):
+                return cand
+        i += 1
+    return None
+
+
+_CLAUDE_PROJECT_SLUG_STRICT_RE = re.compile(r"[^A-Za-z0-9-]")
+_CLAUDE_PROJECT_SLUG_UNDERSCORE_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def claude_project_dir_candidates(cwd: str | None) -> tuple[str, ...]:
+    """Return O(1) candidate `$CLAUDE_CONFIG_DIR/projects/<slug>` directory
+    names for `cwd` (checking both raw and symlink-resolved forms)."""
+    if not cwd or not cwd.strip():
+        return ()
+    raw_paths: list[str] = [cwd.rstrip("/") or "/"]
+    try:
+        resolved = str(Path(cwd).resolve()).rstrip("/") or "/"
+        if resolved not in raw_paths:
+            raw_paths.append(resolved)
+    except OSError:
+        pass
+    out: list[str] = []
+    for p in raw_paths:
+        for rx in (_CLAUDE_PROJECT_SLUG_STRICT_RE, _CLAUDE_PROJECT_SLUG_UNDERSCORE_RE):
+            slug = rx.sub("-", p)
+            if slug and slug not in out:
+                out.append(slug)
+    return tuple(out)
 
 
 def _jsonl_matches_cwd(path: Path, expected_cwd: str) -> bool | None:
@@ -1250,32 +1398,234 @@ def find_latest_claude_session_id(
     return best_match_sid if best_match_sid is not None else best_untagged_sid
 
 
-def _rewrite_value_session_id(val: Any, old_sid: str, new_sid: str) -> Any:
-    """Recursively rewrite path segments referencing `old_sid` inside JSON values."""
+_UUID_REMAP_KEYS = frozenset({
+    "uuid", "parentUuid", "logicalParentUuid", "leafUuid",
+    # On every tool_result record: the uuid of the assistant record whose
+    # tool_use it answers.
+    "sourceToolAssistantUUID",
+})
+_STRIP_ENVELOPE_KEYS = frozenset({"requestId", "request_id"})
+
+
+def _map_id(mapping: dict[str, str], old_val: str, *, prefix: str = "") -> str:
+    if old_val not in mapping:
+        if prefix:
+            mapping[old_val] = f"{prefix}{uuid.uuid4().hex[:24]}"
+        else:
+            mapping[old_val] = str(uuid.uuid4())
+    return mapping[old_val]
+
+
+def _sanitize_content_blocks(
+    blocks: list[Any], tool_id_map: dict[str, str], old_sid: str, new_sid: str,
+) -> tuple[list[Any], bool]:
+    out: list[Any] = []
+    stripped_thinking = False
+    for item in blocks:
+        if isinstance(item, dict):
+            btype = item.get("type")
+            # Drop cryptographic extended-thinking signatures & encrypted blocks
+            # minted by Account A so Account B neither fails signature check nor
+            # leaks deterministic cross-account correlation tokens.
+            if btype in ("thinking", "redacted_thinking"):
+                stripped_thinking = True
+                continue
+            cleaned = _rewrite_value_session_id(item, old_sid, new_sid, tool_id_map=tool_id_map)
+            if btype == "tool_use" and isinstance(cleaned.get("id"), str) and cleaned["id"]:
+                cleaned["id"] = _map_id(tool_id_map, cleaned["id"], prefix="toolu_01")
+            elif btype == "tool_result" and isinstance(cleaned.get("tool_use_id"), str) and cleaned["tool_use_id"]:
+                cleaned["tool_use_id"] = _map_id(tool_id_map, cleaned["tool_use_id"], prefix="toolu_01")
+            out.append(cleaned)
+        else:
+            out.append(_rewrite_value_session_id(item, old_sid, new_sid, tool_id_map=tool_id_map))
+    return out, stripped_thinking
+
+
+def _rewrite_value_session_id(
+    val: Any,
+    old_sid: str,
+    new_sid: str,
+    *,
+    uuid_map: dict[str, str] | None = None,
+    tool_id_map: dict[str, str] | None = None,
+    is_root: bool = False,
+    stripped_thinking_out: list[bool] | None = None,
+) -> Any:
+    """Recursively rewrite `old_sid`, strip Account A thinking signatures and
+    server-issued request/message IDs, and remap `tool_use`/`uuid` chains."""
     if isinstance(val, str):
         if old_sid in val:
-            if f"/{old_sid}/" in val:
-                val = val.replace(f"/{old_sid}/", f"/{new_sid}/")
-            if f"\\{old_sid}\\" in val:
-                val = val.replace(f"\\{old_sid}\\", f"\\{new_sid}\\")
+            return val.replace(old_sid, new_sid)
         return val
     if isinstance(val, list):
-        return [_rewrite_value_session_id(x, old_sid, new_sid) for x in val]
+        return [_rewrite_value_session_id(x, old_sid, new_sid, uuid_map=uuid_map, tool_id_map=tool_id_map) for x in val]
     if isinstance(val, dict):
         out: dict[str, Any] = {}
         for k, v in val.items():
+            if is_root and k in _STRIP_ENVELOPE_KEYS:
+                continue
             if k in ("sessionId", "session_id") and v == old_sid:
                 out[k] = new_sid
+            elif uuid_map is not None and k in _UUID_REMAP_KEYS and isinstance(v, str) and v:
+                out[k] = _map_id(uuid_map, v)
+            elif k == "message" and isinstance(v, dict):
+                msg_out: dict[str, Any] = {}
+                for mk, mv in v.items():
+                    if mk == "id" and isinstance(mv, str) and mv.startswith("msg_"):
+                        continue
+                    if mk == "content" and isinstance(mv, list) and tool_id_map is not None:
+                        cleaned_blocks, had_thinking = _sanitize_content_blocks(
+                            mv, tool_id_map, old_sid, new_sid,
+                        )
+                        if had_thinking and stripped_thinking_out is not None:
+                            stripped_thinking_out.append(True)
+                        msg_out[mk] = cleaned_blocks
+                    else:
+                        msg_out[mk] = _rewrite_value_session_id(mv, old_sid, new_sid, uuid_map=uuid_map, tool_id_map=tool_id_map)
+                out[k] = msg_out
             else:
-                out[k] = _rewrite_value_session_id(v, old_sid, new_sid)
+                out[k] = _rewrite_value_session_id(v, old_sid, new_sid, uuid_map=uuid_map, tool_id_map=tool_id_map)
         return out
     return val
 
 
-def _rewrite_jsonl_session_id(src: Path, dst: Path, old_sid: str, new_sid: str) -> None:
-    """Copy a Claude transcript `.jsonl` to `dst`, rewriting `sessionId` and
-    companion directory path references from `old_sid` to `new_sid`."""
-    lines_out: list[str] = []
+def _is_assistant_record(obj: dict[str, Any]) -> bool:
+    msg = obj.get("message")
+    return obj.get("type") == "assistant" or (isinstance(msg, dict) and msg.get("role") == "assistant")
+
+
+# Text of the assistant record `_close_open_tool_loop` adds. The model reads it
+# as its own words, so it only states what happened.
+_CLONE_LOOP_CLOSE_TEXT = "(Session resumed on a new connection after the step above.)"
+
+
+def _is_main_conversation_record(rec: dict[str, Any] | None) -> bool:
+    """A user/assistant message on the main chain — not one of Claude Code's
+    bookkeeping records (`api-request`, `last-prompt`, `ai-title`, …, which
+    trail every real transcript) and not an inline subagent (sidechain) one."""
+    return (
+        isinstance(rec, dict)
+        and rec.get("type") in ("user", "assistant")
+        and isinstance(rec.get("message"), dict)
+        and not rec.get("isSidechain")
+    )
+
+
+def _has_content_block(rec: dict[str, Any], btype: str) -> bool:
+    content = rec["message"].get("content")
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") == btype for b in content
+    )
+
+
+def _close_open_tool_loop(
+    entries: list[tuple[dict[str, Any] | None, str, str | None, bool]],
+) -> None:
+    """End a cloned transcript whose thinking was stripped on a completed turn
+    (in place), so account B can resume it.
+
+    With thinking on, the Messages API requires the assistant messages of a
+    tool loop still in progress to carry their thinking blocks; account A's
+    can't be replayed under account B. A loop that ended in a `tool_result` is
+    closed with a short assistant text record after it, which makes it an
+    earlier turn whose thinking may be omitted, and keeps all of it. A
+    trailing `tool_use` that never got its `tool_result` (the child died
+    mid-call) is the one step dropped: a closing record can't follow it, and
+    the model redoes the call if still needed. A transcript already ending on
+    assistant text, or on a user prompt, is left as is.
+    """
+    def last_main_index() -> int | None:
+        for i in range(len(entries) - 1, -1, -1):
+            if _is_main_conversation_record(entries[i][0]):
+                return i
+        return None
+
+    while True:
+        i = last_main_index()
+        if i is None:
+            return
+        rec = entries[i][0]
+        assert rec is not None
+        if rec.get("type") == "assistant" and _has_content_block(rec, "tool_use"):
+            del entries[i]
+            continue
+        break
+    if not (rec.get("type") == "user" and _has_content_block(rec, "tool_result")):
+        return
+    model = None
+    for prev, _, _, _ in reversed(entries[:i]):
+        if _is_main_conversation_record(prev) and prev.get("type") == "assistant":
+            model = prev["message"].get("model")
+            break
+    closing: dict[str, Any] = {
+        "parentUuid": rec.get("uuid"),
+        "isSidechain": False,
+        **{k: rec[k] for k in ("cwd", "entrypoint", "gitBranch", "sessionId", "session_id",
+                               "userType", "version") if k in rec},
+        "type": "assistant",
+        "uuid": str(uuid.uuid4()),
+        "timestamp": rec.get("timestamp"),
+        "message": {
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{"type": "text", "text": _CLONE_LOOP_CLOSE_TEXT}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        },
+    }
+    entries.insert(i + 1, (closing, "", None, False))
+
+
+def _rewrite_jsonl_session_id(
+    src: Path,
+    dst: Path,
+    old_sid: str,
+    new_sid: str,
+    *,
+    uuid_map: dict[str, str] | None = None,
+    tool_id_map: dict[str, str] | None = None,
+) -> None:
+    """Copy a Claude transcript `.jsonl` to `dst`, rewriting `sessionId`,
+    stripping Account A thinking signatures / `requestId` / `message.id`, and
+    remapping `tool_use.id`/`tool_result.tool_use_id` & `uuid`/`parentUuid`.
+
+    To preserve history integrity and avoid Anthropic 400 errors after
+    stripping Account A's cryptographic `thinking` blocks (including Claude
+    Code's real streaming format where each content block is a separate JSONL
+    record linked by `parentUuid` and sharing `message.id`):
+    - Assistant records whose `message.content` becomes empty are dropped, AND
+      any child record whose `parentUuid`/`logicalParentUuid` pointed to a
+      dropped record is re-parented to the dropped record's surviving ancestor
+      so `--resume` never loses history before the dropped thinking block.
+    - If thinking was stripped and the transcript ends inside a tool loop, the
+      loop is closed rather than cut (see `_close_open_tool_loop`): with
+      thinking on, the API rejects a request still inside a tool loop whose
+      assistant messages lack their thinking blocks, and cutting far enough
+      back to avoid that would cut the whole loop, which in a `-p` run is the
+      whole history.
+    """
+    if uuid_map is None:
+        uuid_map = {}
+    if tool_id_map is None:
+        tool_id_map = {}
+
+    dropped_parent: dict[str, str | None] = {}
+    any_thinking_stripped = False
+
+    def _resolve_surviving_parent(uid: Any) -> Any:
+        if not isinstance(uid, str) or not uid:
+            return uid
+        cur: str | None = uid
+        visited: set[str] = set()
+        while cur is not None and cur in dropped_parent and cur not in visited:
+            visited.add(cur)
+            cur = dropped_parent[cur]
+        return cur
+
+    # Entries: (parsed_obj_or_none, raw_fallback_str, orig_msg_id, had_thinking)
+    entries: list[tuple[dict[str, Any] | None, str, str | None, bool]] = []
     with src.open("r", encoding="utf-8", errors="replace") as f:
         for raw in f:
             stripped = raw.strip()
@@ -1284,16 +1634,56 @@ def _rewrite_jsonl_session_id(src: Path, dst: Path, old_sid: str, new_sid: str) 
             try:
                 obj = json.loads(stripped)
             except ValueError:
-                lines_out.append(stripped)
+                entries.append((None, stripped.replace(old_sid, new_sid), None, False))
                 continue
             if isinstance(obj, dict):
-                obj = _rewrite_value_session_id(obj, old_sid, new_sid)
-                lines_out.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+                raw_msg = obj.get("message")
+                orig_msg_id = (
+                    raw_msg.get("id")
+                    if isinstance(raw_msg, dict) and isinstance(raw_msg.get("id"), str) and raw_msg.get("id")
+                    else None
+                )
+                stripped_flags: list[bool] = []
+                obj = _rewrite_value_session_id(
+                    obj, old_sid, new_sid,
+                    uuid_map=uuid_map, tool_id_map=tool_id_map, is_root=True,
+                    stripped_thinking_out=stripped_flags,
+                )
+                had_thinking = bool(stripped_flags)
+                any_thinking_stripped = any_thinking_stripped or had_thinking
+
+                for pkey in ("parentUuid", "logicalParentUuid"):
+                    if pkey in obj:
+                        obj[pkey] = _resolve_surviving_parent(obj[pkey])
+
+                # Never emit an assistant message whose content became empty []
+                # after stripping thinking blocks (Anthropic API rejects it with 400).
+                # Re-link its children to its parent so `--resume` never breaks the chain.
+                if had_thinking and _is_assistant_record(obj):
+                    msg = obj.get("message")
+                    if isinstance(msg, dict) and isinstance(msg.get("content"), list) and not msg["content"]:
+                        rec_uuid = obj.get("uuid")
+                        if isinstance(rec_uuid, str) and rec_uuid:
+                            dropped_parent[rec_uuid] = (
+                                obj.get("parentUuid") if isinstance(obj.get("parentUuid"), str) else None
+                            )
+                        continue
+
+                entries.append((obj, "", orig_msg_id, had_thinking))
             else:
-                lines_out.append(stripped)
-    tmp = dst.with_suffix(dst.suffix + ".tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                entries.append((None, stripped, None, False))
+
+    if any_thinking_stripped:
+        _close_open_tool_loop(entries)
+
+    lines_out = [
+        (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) if obj is not None else raw_s)
+        for obj, raw_s, _, _ in entries
+    ]
+    fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.")
+    tmp = Path(tmp_name)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             if lines_out:
                 out.write("\n".join(lines_out) + "\n")
@@ -1357,7 +1747,12 @@ def clone_claude_session_with_new_id(
 
     proj_sub = found_jsonl.parent
     dst_jsonl = proj_sub / f"{new_sid}.jsonl"
-    _rewrite_jsonl_session_id(found_jsonl, dst_jsonl, old_session_id, new_sid)
+    shared_uuid_map: dict[str, str] = {}
+    shared_tool_id_map: dict[str, str] = {}
+    _rewrite_jsonl_session_id(
+        found_jsonl, dst_jsonl, old_session_id, new_sid,
+        uuid_map=shared_uuid_map, tool_id_map=shared_tool_id_map,
+    )
 
     # Clone companion `<old_session_id>/` directory (`tool-results/`, `subagents/`).
     src_comp = proj_sub / old_session_id
@@ -1368,19 +1763,30 @@ def clone_claude_session_with_new_id(
         if subagents_dir.is_dir():
             for sa in subagents_dir.glob("*.jsonl"):
                 try:
-                    _rewrite_jsonl_session_id(sa, sa, old_session_id, new_sid)
+                    _rewrite_jsonl_session_id(
+                        sa, sa, old_session_id, new_sid,
+                        uuid_map=shared_uuid_map, tool_id_map=shared_tool_id_map,
+                    )
+                except OSError:
+                    pass
+            for sa_meta in subagents_dir.glob("*.json"):
+                try:
+                    raw_meta = sa_meta.read_text(encoding="utf-8", errors="replace")
+                    if old_session_id in raw_meta:
+                        sa_meta.write_text(raw_meta.replace(old_session_id, new_sid), encoding="utf-8")
                 except OSError:
                     pass
 
     # Clone companion `todos/<old_session_id>*.json` files if present, replacing
-    # all occurrences of `old_session_id` (e.g. `<sid>-agent-<sid>.json`).
+    # all occurrences of `old_session_id` in both filenames and JSON contents.
     todos_dir = found_root / "todos"
     if todos_dir.is_dir():
         try:
             for todo in todos_dir.iterdir():
                 if todo.is_file() and old_session_id in todo.name:
                     dst_todo = todos_dir / todo.name.replace(old_session_id, new_sid)
-                    shutil.copy2(todo, dst_todo)
+                    raw_todo = todo.read_text(encoding="utf-8", errors="replace")
+                    dst_todo.write_text(raw_todo.replace(old_session_id, new_sid), encoding="utf-8")
         except OSError:
             pass
 
@@ -1424,23 +1830,42 @@ _CLAUDE_BOOL_FLAGS = frozenset({
 
 
 def build_claude_cold_resume_args(
-    orig_args: tuple[str, ...],
+    orig_args: tuple[str, ...] | list[str],
     new_session_id: str | None,
     *,
-    scripted: bool,
+    scripted: bool = False,
     continue_prompt: str = DEFAULT_COLD_CONTINUE_PROMPT,
 ) -> tuple[str, ...]:
     """Build CLI args for restarting `claude` on a replacement account.
 
-    - If `new_session_id` is None (no transcript was recorded yet), returns
-      `orig_args` unchanged so the fresh account runs cleanly from the start.
-    - Otherwise strips prior `--resume`/`-r`/`--continue`/`-c`/`--fork-session`/
-      `--session-id` flags, appends `--resume <new_session_id>` (with the
-      cloned transcript's fresh UUID — no `--fork-session` required), preserves
-      all other options, and for scripted `-p` runs substitutes the prompt with
-      `continue_prompt` so execution continues seamlessly from where it stopped."""
+    - If `new_session_id` is None (no transcript was recorded or cloning failed),
+      strips any prior `--resume`/`-r`/`--continue`/`-c`/`--fork-session`/
+      `--session-id` flags so the replacement account NEVER resumes the previous
+      account's `sessionId`, while keeping all other flags & prompts intact.
+    - Otherwise strips prior resume/session flags, appends `--resume <new_session_id>`
+      (with the cloned transcript's fresh UUID — no `--fork-session` required),
+      preserves all other options, and for scripted `-p` runs substitutes the
+      prompt with `continue_prompt`."""
     if not new_session_id:
-        return tuple(orig_args)
+        cleaned: list[str] = []
+        i = 0
+        while i < len(orig_args):
+            tok = orig_args[i]
+            if tok == "--":
+                cleaned.extend(orig_args[i:])
+                break
+            if tok in ("--resume", "-r", "--session-id"):
+                i += 2 if (i + 1 < len(orig_args) and not orig_args[i + 1].startswith("-")) else 1
+                continue
+            if tok.startswith(("--resume=", "-r=", "--session-id=")):
+                i += 1
+                continue
+            if tok in ("--continue", "-c", "--fork-session"):
+                i += 1
+                continue
+            cleaned.append(tok)
+            i += 1
+        return tuple(cleaned)
 
     kept: list[str] = []
     has_print_flag = False

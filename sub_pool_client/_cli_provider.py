@@ -30,6 +30,7 @@ from sub_pool_client import _cred_guard, _usage
 from sub_pool_client._shared import (
     CLAUDE_ACCOUNT_KEYS,
     CLAUDE_BYPASS_ENV_VARS,
+    _strip_claude_account_caches,
     check_claude_settings_conflicts,
     claude_home_lock,
     parse_claude_cli_settings_args,
@@ -459,6 +460,7 @@ def _init_claude_session(home: Path, session_dir: Path) -> None:
                 base_captured = False
     for key in CLAUDE_ACCOUNT_KEYS:
         data.pop(key, None)
+    _strip_claude_account_caches(data)
     _prune_stale_session_bases()
     _CLAUDE_SESSION_BASES[session_dir.resolve()] = (
         copy.deepcopy(data) if base_captured else _BASE_UNAVAILABLE
@@ -488,6 +490,7 @@ def _commit_claude_session(session_dir: Path, home: Path) -> Path | None:
         return None
     for key in CLAUDE_ACCOUNT_KEYS:
         session_data.pop(key, None)
+    _strip_claude_account_caches(session_data)
 
     if base is _BASE_UNAVAILABLE:
         log.warning(

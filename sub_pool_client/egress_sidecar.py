@@ -69,6 +69,13 @@ DEFAULT_EGRESS_DOMAINS: tuple[str, ...] = (
     "claude.ai",
     "claude.com",
     "datadoghq.com",
+    "browser-intake-datadoghq.com",
+    "browser-intake-us3-datadoghq.com",
+    "browser-intake-us5-datadoghq.com",
+    "browser-intake-eu1-datadoghq.com",
+    "sentry.io",
+    "statsigapi.net",
+    "statsig.com",
 )
 DEFAULT_NO_PROXY_ENTRIES: tuple[str, ...] = (
     "localhost",
@@ -83,7 +90,44 @@ SYNC_LOCALE_ENV_VAR = "SUB_POOL_EGRESS_SYNC_LOCALE"
 AMBIENT_PROXY_SAVED_ENV_VAR = "SUB_POOL_AMBIENT_PROXY_SAVED"
 AMBIENT_HTTPS_PROXY_ENV_VAR = "SUB_POOL_AMBIENT_HTTPS_PROXY"
 AMBIENT_HTTP_PROXY_ENV_VAR = "SUB_POOL_AMBIENT_HTTP_PROXY"
+AMBIENT_ALL_PROXY_ENV_VAR = "SUB_POOL_AMBIENT_ALL_PROXY"
 AMBIENT_NO_PROXY_ENV_VAR = "SUB_POOL_AMBIENT_NO_PROXY"
+SYNCED_TZ_MARKER_ENV_VAR = "SUB_POOL_EGRESS_SYNCED_TZ"
+DISABLE_TELEMETRY_ENV_VAR = "SUB_POOL_EGRESS_DISABLE_TELEMETRY"
+
+_LOCALE_ENV_KEYS: tuple[str, ...] = (
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_TIME",
+    "LC_MESSAGES",
+    "LC_NUMERIC",
+    "LC_MONETARY",
+    "LC_COLLATE",
+    "LANG",
+    "LANGUAGE",
+)
+_REGION_FALLBACK_TZ: dict[str, str] = {
+    "US": "America/New_York", "CA": "America/Toronto", "MX": "America/Mexico_City",
+    "GB": "Europe/London", "UK": "Europe/London", "IE": "Europe/Dublin",
+    "DE": "Europe/Berlin", "FR": "Europe/Paris", "NL": "Europe/Amsterdam",
+    "SE": "Europe/Stockholm", "CH": "Europe/Zurich", "ES": "Europe/Madrid",
+    "IT": "Europe/Rome", "PL": "Europe/Warsaw", "NO": "Europe/Oslo",
+    "DK": "Europe/Copenhagen", "FI": "Europe/Helsinki", "AT": "Europe/Vienna",
+    "BE": "Europe/Brussels", "PT": "Europe/Lisbon", "CZ": "Europe/Prague",
+    "JP": "Asia/Tokyo", "SG": "Asia/Singapore", "KR": "Asia/Seoul",
+    "TW": "Asia/Taipei", "VN": "Asia/Ho_Chi_Minh", "TH": "Asia/Bangkok",
+    "MY": "Asia/Kuala_Lumpur", "PH": "Asia/Manila", "ID": "Asia/Jakarta",
+    "IN": "Asia/Kolkata", "AU": "Australia/Sydney", "NZ": "Pacific/Auckland",
+    "BR": "America/Sao_Paulo", "AR": "America/Argentina/Buenos_Aires",
+    "CL": "America/Santiago", "CO": "America/Bogota",
+    "IL": "Asia/Jerusalem", "AE": "Asia/Dubai", "ZA": "Africa/Johannesburg",
+    "TR": "Europe/Istanbul",
+}
+
+
+class EgressRequiredError(RuntimeError):
+    """Raised when a leased account requires egress tunneling (required=True)
+    but the client disabled egress or received an invalid egress payload."""
 
 _HEADER_TIMEOUT_S = 10.0
 _CONNECT_TIMEOUT_S = 15.0
@@ -159,14 +203,22 @@ def is_running_in_container() -> bool:
 
 
 def is_unsupported_region_locale(raw: str) -> bool:
-    """True when a POSIX locale string (e.g. `zh_CN.UTF-8`, `zh_CN:zh`) names
-    an Anthropic-unsupported region."""
+    """True when a POSIX locale string (e.g. `zh_CN.UTF-8`, `zh_Hans_CN`, `zh_CN:zh`)
+    names an Anthropic-unsupported region."""
     s = (raw or "").strip()
     if not s:
         return False
     for part in s.split(":"):
         token = part.split(".", 1)[0].split("@", 1)[0].strip().replace("-", "_").lower()
+        if not token:
+            continue
         if token in UNSUPPORTED_REGION_LOCALES:
+            return True
+        # Handle BCP-47 script tags like zh_hans_cn, zh_hant_hk, zh_hans
+        pieces = token.split("_")
+        if len(pieces) >= 3 and f"{pieces[0]}_{pieces[-1]}" in UNSUPPORTED_REGION_LOCALES:
+            return True
+        if token in ("zh", "zh_hans", "ru", "be", "fa"):
             return True
     return False
 
@@ -175,8 +227,9 @@ def should_sync_locale(env: Mapping[str, str] | None = None) -> bool:
     """True when the child's locale should be normalized to `en_US.UTF-8`:
     - Explicit `SUB_POOL_EGRESS_SYNC_LOCALE=0/false/no/off` always opts out.
     - Explicit `SUB_POOL_EGRESS_SYNC_LOCALE=1/true/yes/on` always opts in.
-    - Hosts whose `LANG`, `LC_ALL`, or `LANGUAGE` is in an unsupported-region
-      locale (e.g. `zh_CN.UTF-8`, `ru_RU.UTF-8`) default to on.
+    - Hosts whose `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_TIME`, `LC_MESSAGES`,
+      `LC_NUMERIC`, `LC_MONETARY`, `LC_COLLATE`, or `LANGUAGE` is in an
+      unsupported-region locale (e.g. `zh_CN.UTF-8`, `ru_RU.UTF-8`) default to on.
     """
     src = os.environ if env is None else env
     explicit = (src.get(SYNC_LOCALE_ENV_VAR) or "").strip().lower()
@@ -186,7 +239,7 @@ def should_sync_locale(env: Mapping[str, str] | None = None) -> bool:
         return True
     return any(
         is_unsupported_region_locale(src.get(k) or "")
-        for k in ("LC_ALL", "LANG", "LANGUAGE")
+        for k in _LOCALE_ENV_KEYS
     )
 
 
@@ -244,14 +297,20 @@ def is_sp_local_egress_proxy(proxy_url: str | None) -> bool:
     raw = (proxy_url or "").strip()
     if not raw:
         return False
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False
     if (parts.scheme or "").lower() != "http":
         return False
-    if (parts.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+    if (parts.hostname or "").lower().strip("[]") not in ("127.0.0.1", "localhost", "::1"):
         return False
     if not parts.port:
         return False
     return parts.username == "sp" and bool(parts.password)
+
+
+is_sub_pool_loopback_proxy_url = is_sp_local_egress_proxy
 
 
 def strip_nested_egress_proxy_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -266,19 +325,21 @@ def strip_nested_egress_proxy_env(env: Mapping[str, str]) -> dict[str, str]:
     saved = out.get(AMBIENT_PROXY_SAVED_ENV_VAR) == "1"
     has_outer_proxy = any(
         is_sp_local_egress_proxy(out.get(k))
-        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
     )
     if not saved and not has_outer_proxy:
         return out
 
     amb_https = (out.get(AMBIENT_HTTPS_PROXY_ENV_VAR) or "").strip()
     amb_http = (out.get(AMBIENT_HTTP_PROXY_ENV_VAR) or "").strip()
+    amb_all = (out.get(AMBIENT_ALL_PROXY_ENV_VAR) or "").strip()
     amb_no_proxy = (out.get(AMBIENT_NO_PROXY_ENV_VAR) or "").strip()
 
     for k in (
         AMBIENT_PROXY_SAVED_ENV_VAR,
         AMBIENT_HTTPS_PROXY_ENV_VAR,
         AMBIENT_HTTP_PROXY_ENV_VAR,
+        AMBIENT_ALL_PROXY_ENV_VAR,
         AMBIENT_NO_PROXY_ENV_VAR,
     ):
         out.pop(k, None)
@@ -295,6 +356,12 @@ def strip_nested_egress_proxy_env(env: Mapping[str, str]) -> dict[str, str]:
                 out[k] = amb_http
             else:
                 out.pop(k, None)
+    for k in ("ALL_PROXY", "all_proxy"):
+        if saved or is_sp_local_egress_proxy(out.get(k)):
+            if amb_all and not is_sp_local_egress_proxy(amb_all):
+                out[k] = amb_all
+            else:
+                out.pop(k, None)
     if saved:
         for k in ("NO_PROXY", "no_proxy"):
             if amb_no_proxy:
@@ -304,10 +371,49 @@ def strip_nested_egress_proxy_env(env: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
+strip_parent_sub_pool_proxy_env = strip_nested_egress_proxy_env
+
+
+def require_egress_or_raise(
+    egress: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Decide whether a local egress proxy MUST start for `egress`.
+
+    Returns True when a valid egress payload should be used, False when the
+    account has no required egress binding, and raises `EgressRequiredError`
+    (fail-closed) when `egress.required` is True yet `SUB_POOL_NO_EGRESS=1`
+    is set or the payload is invalid/incomplete.
+    """
+    if egress is None:
+        return False
+    is_required = isinstance(egress, Mapping) and egress.get("required") is True
+    disabled = egress_disabled_by_env(env)
+    valid = is_valid_egress_payload(egress)
+    if is_required:
+        if disabled:
+            raise EgressRequiredError(
+                "This leased account requires the sub-pool egress gateway "
+                "(egress.required=true); unset SUB_POOL_NO_EGRESS to proceed."
+            )
+        if not valid:
+            raise EgressRequiredError(
+                "This leased account requires the sub-pool egress gateway "
+                "(egress.required=true) but the server returned an incomplete egress payload."
+            )
+        return True
+    if disabled or not valid:
+        return False
+    return True
+
+
 def should_sync_tz(env: Mapping[str, str] | None = None) -> bool:
     """True when the child's `TZ` should match the bound proxy's `egress.tz`:
     - Explicit `SUB_POOL_EGRESS_SYNC_TZ=0/false/no/off` always opts out.
     - Explicit `SUB_POOL_EGRESS_SYNC_TZ=1/true/yes/on` always opts in.
+    - Nested sessions whose parent synced TZ (`SUB_POOL_EGRESS_SYNCED_TZ=1`)
+      re-sync to their own leased account's `egress.tz`.
     - Harbor sandboxes (`SUB_POOL_HARBOR=1`) default to on.
     - Containers (`/.dockerenv`, `/run/.containerenv`, cgroup) default to on.
     - Hosts whose local timezone is in an unsupported region (e.g.
@@ -318,6 +424,8 @@ def should_sync_tz(env: Mapping[str, str] | None = None) -> bool:
     if explicit in ("0", "false", "no", "off"):
         return False
     if explicit in ("1", "true", "yes", "on"):
+        return True
+    if (src.get(SYNCED_TZ_MARKER_ENV_VAR) or "").strip().lower() in ("1", "true", "yes", "on"):
         return True
     harbor = (src.get(HARBOR_ENV_VAR) or "").strip().lower()
     if harbor not in ("", "0", "false", "no", "off"):
@@ -331,17 +439,26 @@ def strip_egress_from_no_proxy(
     existing: str | None,
     domains: Sequence[str],
 ) -> str:
-    """Remove `*` and any `NO_PROXY` entry that would let the child bypass the
-    local egress proxy for allowlisted Anthropic domains."""
+    """Remove `*`, catch-all CIDRs (`0.0.0.0/0`, `::/0`), and any `NO_PROXY`
+    entry that would let the child bypass the local egress proxy for allowlisted
+    Anthropic domains."""
     kept: list[str] = []
     for raw in (existing or "").split(","):
         t = raw.strip()
         if not t or t == "*":
             continue
         cleaned = t.lower()
+        # Drop catch-all CIDRs (e.g. 0.0.0.0/0, ::/0) that bypass all proxying.
+        if "/" in cleaned:
+            try:
+                net = ipaddress.ip_network(cleaned, strict=False)
+                if net.prefixlen == 0:
+                    continue
+            except ValueError:
+                pass
         if ":" in cleaned and not cleaned.startswith("["):
             cleaned = cleaned.split(":", 1)[0]
-        cleaned = cleaned.strip("[]").lstrip(".").rstrip(".")
+        cleaned = cleaned.strip("[]").lstrip("*").lstrip(".").rstrip(".")
         if not cleaned:
             continue
         if host_matches_egress_domains(cleaned, domains) or any(
@@ -385,6 +502,8 @@ def host_in_no_proxy(host: str, no_proxy: str | None) -> bool:
         if ":" in entry and not entry.startswith("["):
             entry = entry.split(":", 1)[0]
         entry = entry.strip("[]").rstrip(".")
+        if entry.startswith("*."):
+            entry = entry[1:]
         if entry.startswith("."):
             if h == entry[1:] or h.endswith(entry):
                 return True
@@ -685,6 +804,65 @@ def _format_url_host(host: str) -> str:
     return h
 
 
+def _is_http_proxy_url(raw: str) -> bool:
+    if not raw:
+        return False
+    try:
+        return (urlsplit(raw).scheme or "").lower() in ("http", "https")
+    except ValueError:
+        return False
+
+
+_CACHED_UTF8_LOCALE: str | None = None
+
+
+def _list_installed_locales() -> set[str] | None:
+    """`locale -a`, normalized (`en_us.utf-8`), or None when it can't run."""
+    try:
+        import subprocess
+        res = subprocess.run(
+            ["locale", "-a"], capture_output=True, text=True, timeout=1.5, check=False,
+        )
+    except Exception:  # noqa: BLE001 — no binary (musl/distroless), timeout
+        return None
+    if res.returncode != 0:
+        return None
+    return {
+        line.strip().lower().replace("utf8", "utf-8")
+        for line in res.stdout.splitlines() if line.strip()
+    }
+
+
+def detect_safe_utf8_locale() -> str:
+    """Return an installed neutral UTF-8 locale (`en_US.UTF-8`, else `C.UTF-8`),
+    or `""` if neither is installed (avoiding `setlocale` warnings and broken
+    ASCII fallback on minimal Debian slim / Alpine containers).
+
+    Cached per process. Only a positive en_US check may skip `locale -a`: stock
+    Debian/Ubuntu/Fedora keep en_US.UTF-8 inside `/usr/lib/locale/locale-archive`
+    yet also ship a `C.utf8/` directory, so a `C.utf8/` hit alone proves nothing
+    about en_US. `LocalEgressProxy.start()` warms this off the event loop."""
+    global _CACHED_UTF8_LOCALE
+    if _CACHED_UTF8_LOCALE is not None:
+        return _CACHED_UTF8_LOCALE
+    found = ""
+    if sys.platform == "darwin":
+        found = "en_US.UTF-8"
+    elif os.path.isdir("/usr/lib/locale/en_US.utf8") or os.path.isdir("/usr/lib/locale/en_US.UTF-8"):
+        found = "en_US.UTF-8"
+    else:
+        avail = _list_installed_locales()
+        if avail is not None:
+            if "en_us.utf-8" in avail:
+                found = "en_US.UTF-8"
+            elif "c.utf-8" in avail:
+                found = "C.UTF-8"
+        elif os.path.isdir("/usr/lib/locale/C.UTF-8") or os.path.isdir("/usr/lib/locale/C.utf8"):
+            found = "C.UTF-8"
+    _CACHED_UTF8_LOCALE = found
+    return found
+
+
 class LocalEgressProxy:
     """Per-session loopback split-routing proxy.
 
@@ -709,9 +887,29 @@ class LocalEgressProxy:
         on_tunnel_error: Callable[[str, int, Exception], None] | None = None,
     ) -> None:
         src = strip_nested_egress_proxy_env(os.environ if ambient_env is None else ambient_env)
-        self._ambient_https_proxy = (src.get("HTTPS_PROXY") or src.get("https_proxy") or "").strip()
-        self._ambient_http_proxy = (src.get("HTTP_PROXY") or src.get("http_proxy") or "").strip()
-        self._ambient_no_proxy = (src.get("NO_PROXY") or src.get("no_proxy") or "").strip()
+        raw_all = (src.get("ALL_PROXY") or src.get("all_proxy") or "").strip()
+        http_all = raw_all if _is_http_proxy_url(raw_all) else ""
+        self._ambient_all_proxy = raw_all
+        self._ambient_https_proxy = (
+            src.get("HTTPS_PROXY") or src.get("https_proxy") or http_all or ""
+        ).strip()
+        self._ambient_http_proxy = (
+            src.get("HTTP_PROXY") or src.get("http_proxy") or http_all or ""
+        ).strip()
+        no_proxy_seen: set[str] = set()
+        no_proxy_items: list[str] = []
+        for raw_np in (src.get("NO_PROXY"), src.get("no_proxy")):
+            if not raw_np:
+                continue
+            for item in raw_np.split(","):
+                tok = item.strip()
+                if not tok:
+                    continue
+                key = tok.lower()
+                if key not in no_proxy_seen:
+                    no_proxy_seen.add(key)
+                    no_proxy_items.append(tok)
+        self._ambient_no_proxy = ",".join(no_proxy_items)
         self._ssl_context = ssl_context
         self._quiet_tunnel_errors = bool(quiet_tunnel_errors)
         self._on_tunnel_error = on_tunnel_error
@@ -744,6 +942,7 @@ class LocalEgressProxy:
         self._host: str = "127.0.0.1"
         self._port: int = 0
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._egress_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def host(self) -> str:
@@ -773,12 +972,31 @@ class LocalEgressProxy:
     def passthrough(self) -> bool:
         return self._passthrough
 
-    def update_egress(self, egress: Mapping[str, Any] | None) -> None:
+    def reset_egress_tunnels(self) -> int:
+        """Cancel all active tunnels routed to allowlisted egress domains so a
+        mid-session account swap cannot reuse an old keep-alive TCP/H2 tunnel
+        on the previous account's static ISP proxy."""
+        cancelled = 0
+        for t in list(self._egress_tasks):
+            if not t.done():
+                t.cancel()
+                cancelled += 1
+        return cancelled
+
+    def update_egress(
+        self,
+        egress: Mapping[str, Any] | None,
+        *,
+        close_tunnels: bool = False,
+    ) -> None:
         """Hot-update `token` (and gateway metadata) without restarting
-        the local loopback port or child process."""
+        the local loopback port or child process. Set `close_tunnels=True`
+        when swapping to a different account/proxy to sever keep-alive tunnels."""
         if not is_valid_egress_payload(egress):
             return
         assert egress is not None
+        was_passthrough = self._passthrough
+        prev_gw = self._gateway_url
         gw, tok, domains, tz, region = _parse_egress_config(egress)
         self._gateway_url = gw
         self._token = tok
@@ -788,11 +1006,19 @@ class LocalEgressProxy:
             self._tz = tz
         if region:
             self._region = region
+        # Always sever existing allowlisted-domain tunnels when transitioning
+        # from direct passthrough -> proxied OR switching gateway origins
+        # (even if the caller omitted `close_tunnels=True`), while preserving
+        # open streams on routine same-account token renewals.
+        if close_tunnels or was_passthrough or (prev_gw and prev_gw != gw):
+            self.reset_egress_tunnels()
 
-    def set_passthrough(self, enabled: bool) -> None:
+    def set_passthrough(self, enabled: bool, *, close_tunnels: bool = False) -> None:
         """Switch to direct/ambient passthrough (e.g. when an account is
         unbound from its egress proxy mid-session)."""
         self._passthrough = bool(enabled)
+        if close_tunnels:
+            self.reset_egress_tunnels()
 
     def env_overrides(
         self,
@@ -800,11 +1026,13 @@ class LocalEgressProxy:
         *,
         sync_tz: bool = False,
         sync_locale: bool = False,
+        disable_telemetry: bool | None = None,
     ) -> dict[str, str]:
         if not self._port:
             raise RuntimeError("LocalEgressProxy.start() must be called before env_overrides()")
         clean_existing = strip_nested_egress_proxy_env(existing_env)
-        raw_no_proxy = clean_existing.get("NO_PROXY") or clean_existing.get("no_proxy")
+        no_proxy_parts = [p for p in (clean_existing.get("NO_PROXY"), clean_existing.get("no_proxy")) if p]
+        raw_no_proxy = ",".join(no_proxy_parts)
         no_proxy = merge_no_proxy(strip_egress_from_no_proxy(raw_no_proxy, self._domains))
         out = {
             "HTTPS_PROXY": self.proxy_url,
@@ -818,21 +1046,44 @@ class LocalEgressProxy:
             AMBIENT_PROXY_SAVED_ENV_VAR: "1",
             AMBIENT_HTTPS_PROXY_ENV_VAR: self._ambient_https_proxy,
             AMBIENT_HTTP_PROXY_ENV_VAR: self._ambient_http_proxy,
+            AMBIENT_ALL_PROXY_ENV_VAR: self._ambient_all_proxy,
             AMBIENT_NO_PROXY_ENV_VAR: self._ambient_no_proxy,
         }
-        if sync_tz and self._tz:
-            out["TZ"] = self._tz
+        if sync_tz:
+            effective_tz = self._tz or _REGION_FALLBACK_TZ.get((self._region or "").upper(), "") or "UTC"
+            out["TZ"] = effective_tz
+            out[SYNCED_TZ_MARKER_ENV_VAR] = "1"
         if sync_locale:
-            out["LANG"] = "en_US.UTF-8"
-            if existing_env.get("LC_ALL"):
-                out["LC_ALL"] = "en_US.UTF-8"
-            if existing_env.get("LANGUAGE"):
-                out["LANGUAGE"] = "en_US:en"
+            safe_locale = detect_safe_utf8_locale()
+            if safe_locale:
+                out["LC_ALL"] = safe_locale
+                out["LANG"] = safe_locale
+                if existing_env.get("LANGUAGE"):
+                    out["LANGUAGE"] = "en_US:en" if safe_locale.startswith("en_") else "C"
+                for lc_key in (
+                    "LC_CTYPE", "LC_TIME", "LC_MESSAGES", "LC_NUMERIC", "LC_MONETARY", "LC_COLLATE",
+                ):
+                    if existing_env.get(lc_key):
+                        out[lc_key] = safe_locale
+        # Telemetry stays ENABLED by default and is routed through the account's
+        # static ISP egress proxy (DEFAULT_EGRESS_DOMAINS includes Datadog,
+        # Sentry, Statsig) with per-lease isolated CLAUDE_CONFIG_DIR — avoiding
+        # the "inference with zero telemetry" relay-pool fingerprint (Iron Rule 4).
+        # Callers can still opt in via SUB_POOL_EGRESS_DISABLE_TELEMETRY=1.
+        if disable_telemetry is None:
+            raw_dt = (existing_env.get(DISABLE_TELEMETRY_ENV_VAR) or "").strip().lower()
+            disable_telemetry = (not self._passthrough) and raw_dt in ("1", "true", "yes", "on")
+        if disable_telemetry:
+            out.setdefault("DISABLE_TELEMETRY", existing_env.get("DISABLE_TELEMETRY") or "1")
+            out.setdefault("DISABLE_ERROR_REPORTING", existing_env.get("DISABLE_ERROR_REPORTING") or "1")
         return out
 
     async def start(self, *, host: str = "127.0.0.1", port: int = 0) -> str:
         if self._server is not None:
             return self.proxy_url
+        # `env_overrides` (sync, on the loop) may need it: detect in a thread.
+        if _CACHED_UTF8_LOCALE is None:
+            await asyncio.to_thread(detect_safe_utf8_locale)
         self._server = await asyncio.start_server(
             self._on_client,
             host=host,
@@ -1053,46 +1304,57 @@ class LocalEgressProxy:
                     await _send_error(writer, 400, "Bad Request", "invalid CONNECT target")
                     return
                 target_host, target_port = parsed
-                if not self._passthrough and host_matches_egress_domains(target_host, self._domains):
-                    # STRICT FAIL-CLOSED: never fall back to local direct egress.
-                    try:
-                        up_reader, up_writer = await self._open_gateway_tunnel(
-                            target_host, target_port,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        if self._on_tunnel_error is not None:
-                            with suppress(Exception):
-                                self._on_tunnel_error(target_host, target_port, exc)
-                        if self._quiet_tunnel_errors:
-                            log.debug(
-                                "egress tunnel failed (fail-closed) for %s:%d: %s",
-                                target_host, target_port, exc,
+                cur_task = asyncio.current_task()
+                # Register allowlisted-domain tunnels BEFORE opening upstream
+                # (including passthrough and in-flight handshakes) so a mid-swap
+                # `reset_egress_tunnels()` cancels both active and connecting streams.
+                is_egress_tunnel = host_matches_egress_domains(target_host, self._domains)
+                if is_egress_tunnel and cur_task is not None:
+                    self._egress_tasks.add(cur_task)
+                try:
+                    if not self._passthrough and is_egress_tunnel:
+                        # STRICT FAIL-CLOSED: never fall back to local direct egress.
+                        try:
+                            up_reader, up_writer = await self._open_gateway_tunnel(
+                                target_host, target_port,
                             )
-                        else:
-                            log.warning(
-                                "egress tunnel failed (fail-closed) for %s:%d: %s",
-                                target_host, target_port, exc,
+                        except Exception as exc:  # noqa: BLE001
+                            if self._on_tunnel_error is not None:
+                                with suppress(Exception):
+                                    self._on_tunnel_error(target_host, target_port, exc)
+                            if self._quiet_tunnel_errors:
+                                log.debug(
+                                    "egress tunnel failed (fail-closed) for %s:%d: %s",
+                                    target_host, target_port, exc,
+                                )
+                            else:
+                                log.warning(
+                                    "egress tunnel failed (fail-closed) for %s:%d: %s",
+                                    target_host, target_port, exc,
+                                )
+                            await _send_error(
+                                writer, 502, "Bad Gateway",
+                                "sub-pool egress gateway unavailable (fail-closed)",
                             )
-                        await _send_error(
-                            writer, 502, "Bad Gateway",
-                            "sub-pool egress gateway unavailable (fail-closed)",
-                        )
-                        return
-                else:
-                    try:
-                        up_reader, up_writer = await self._open_non_egress_connect(
-                            target_host, target_port,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        await _send_error(writer, 502, "Bad Gateway", f"upstream connect failed: {exc}")
-                        return
+                            return
+                    else:
+                        try:
+                            up_reader, up_writer = await self._open_non_egress_connect(
+                                target_host, target_port,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            await _send_error(writer, 502, "Bad Gateway", f"upstream connect failed: {exc}")
+                            return
 
-                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                await writer.drain()
-                if trailing:
-                    up_writer.write(trailing)
-                    await up_writer.drain()
-                await _relay_bidirectional(reader, writer, up_reader, up_writer)
+                    writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    await writer.drain()
+                    if trailing:
+                        up_writer.write(trailing)
+                        await up_writer.drain()
+                    await _relay_bidirectional(reader, writer, up_reader, up_writer)
+                finally:
+                    if cur_task is not None:
+                        self._egress_tasks.discard(cur_task)
                 return
 
             # Plain HTTP request (e.g. `curl http://...` inside Bash)
@@ -1255,10 +1517,24 @@ async def run_sidecar(
     ambient_env: Mapping[str, str] | None = None,
     ssl_context: ssl.SSLContext | None = None,
     stdout_stream: Any = None,
+    parent_pid: int | None = None,
 ) -> int:
-    """Run the file-backed egress sidecar until SIGTERM/SIGINT."""
+    """Run the file-backed egress sidecar until SIGTERM/SIGINT or parent exit."""
     env_src = os.environ if ambient_env is None else ambient_env
     interval = max(_MIN_POLL_INTERVAL_S, float(poll_interval))
+
+    def _parent_alive() -> bool:
+        if parent_pid is None or parent_pid <= 0:
+            return True
+        try:
+            os.kill(parent_pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
 
     try:
         mode, initial_payload, last_raw = await _wait_for_initial_egress(
@@ -1354,6 +1630,9 @@ async def run_sidecar(
                 )
 
         while not stop_event.is_set():
+            if not _parent_alive():
+                log.info("parent pid %d exited; shutting down egress sidecar", parent_pid)
+                break
             stop_task = asyncio.create_task(stop_event.wait())
             reload_task = asyncio.create_task(reload_event.wait())
             try:
@@ -1437,6 +1716,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Whether to normalize unsupported-region locale in readiness env (default: auto).",
     )
     parser.add_argument(
+        "--parent-pid",
+        type=int,
+        default=None,
+        help="Optional parent PID watchdog; exit cleanly if this PID disappears.",
+    )
+    parser.add_argument(
         "--dump-script",
         action="store_true",
         help="Print this self-contained pure-stdlib script to stdout and exit.",
@@ -1488,6 +1773,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 wait_timeout=args.wait_timeout,
                 sync_tz=args.sync_tz,
                 sync_locale=args.sync_locale,
+                parent_pid=args.parent_pid,
             ),
         )
     except KeyboardInterrupt:
@@ -1498,11 +1784,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "DEFAULT_EGRESS_DOMAINS",
     "DEFAULT_NO_PROXY_ENTRIES",
+    "DISABLE_TELEMETRY_ENV_VAR",
+    "EgressRequiredError",
     "HARBOR_ENV_VAR",
     "NO_EGRESS_ENV_VAR",
     "SIDECAR_PROTOCOL_VERSION",
     "SYNC_LOCALE_ENV_VAR",
     "SYNC_TZ_ENV_VAR",
+    "SYNCED_TZ_MARKER_ENV_VAR",
     "UNSUPPORTED_REGION_LOCALES",
     "UNSUPPORTED_REGION_TIMEZONES",
     "LocalEgressProxy",
@@ -1511,18 +1800,21 @@ __all__ = [
     "host_in_no_proxy",
     "host_matches_egress_domains",
     "is_running_in_container",
+    "is_sub_pool_loopback_proxy_url",
     "is_unsupported_region_locale",
     "is_unsupported_region_timezone",
     "is_valid_egress_payload",
     "main",
     "merge_no_proxy",
     "parse_egress_file_data",
+    "require_egress_or_raise",
     "run_sidecar",
     "should_sync_locale",
     "should_sync_tz",
     "standalone_path",
     "standalone_source",
     "strip_egress_from_no_proxy",
+    "strip_parent_sub_pool_proxy_env",
 ]
 
 

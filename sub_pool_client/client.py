@@ -43,6 +43,9 @@ import copy
 import json
 import logging
 import os
+import re
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -199,11 +202,16 @@ class PooledClient(ClaudeSDKClient):
         self._pending_cold_swap_reason: str | None = None
         self._pending_cold_swap_lease_gone = False
         self._pending_cold_restart = False
+        self._restart_left_to_query = False
         self._cold_swap_trigger = asyncio.Event()
         self._cold_swaps_done = 0
         self._carried_usage: dict | None = None
         self._egress_info: dict | None = None
         self._egress_proxy: _egress_proxy.LocalEgressProxy | None = None
+        # Per-lease isolated CLAUDE_CONFIG_DIR subdirectory under `self._dir`
+        # so swapped accounts never share statsig/telemetry/cache or macOS
+        # Keychain hash slots (RT-I3 / P2-5).
+        self._config_dir: Path | None = None
         # Set by a health swap to interrupt the poll loop's (possibly
         # multi-hour) sleep so it reschedules against the NEW account's token
         # expiry — otherwise a swap to a shorter-lived token could expire
@@ -218,10 +226,12 @@ class PooledClient(ClaudeSDKClient):
         self._pending_cold_swap_reason = None
         self._pending_cold_swap_lease_gone = False
         self._pending_cold_restart = False
+        self._restart_left_to_query = False
         self._cold_swap_trigger.clear()
         self._cold_swaps_done = 0
         self._carried_usage = None
         self._egress_info = None
+        self._config_dir = None
         self._last_session_id = getattr(self._base_options, "resume", None)
         key = dir_key(
             pool_url=self._pool_url,
@@ -249,29 +259,37 @@ class PooledClient(ClaudeSDKClient):
             setting_sources = extra_args["setting-sources"] or ""
         elif setting_sources is None and getattr(self._base_options, "skills", None) is not None:
             setting_sources = ("user", "project")
+        self._opt_cwd: Path | None = Path(opt_cwd) if opt_cwd else None
+        self._setting_sources: Any = setting_sources
+        self._explicit_settings: list[str] = list(explicit_settings)
         config_err = check_claude_settings_conflicts(
             self._dir,
-            cwd=Path(opt_cwd) if opt_cwd else None,
-            setting_sources=setting_sources,
-            explicit_settings=explicit_settings,
+            cwd=self._opt_cwd,
+            setting_sources=self._setting_sources,
+            explicit_settings=self._explicit_settings,
         )
         if config_err:
             raise PoolError("ConfigConflict", config_err)
 
         await self._join_or_acquire_lease()
 
-        # Tell the CLI where to find .credentials.json
-        self._base_options.env["CLAUDE_CONFIG_DIR"] = str(self._dir)
-        # The SDK overlays options.env on os.environ. Removing an option
-        # alone would expose the parent's endpoint or credentials again.
-        for k in (*POOL_ENV_VARS, *CLAUDE_BYPASS_ENV_VARS):
-            if k in os.environ:
-                self._base_options.env[k] = ""
-            else:
-                self._base_options.env.pop(k, None)
-
         try:
+            # Give each lease its own isolated CLAUDE_CONFIG_DIR subdirectory under
+            # `self._dir` so swapped accounts never share local statsig/telemetry/
+            # cache files or macOS Keychain slot hashes (RT-I3 / P2-5). Inside the
+            # `try:` block so any filesystem error cleanly releases the lease.
+            self._config_dir = self._prepare_lease_config_dir(self._lease_id)
+            self._base_options.env["CLAUDE_CONFIG_DIR"] = str(self._config_dir)
+            # The SDK overlays options.env on os.environ. Removing an option
+            # alone would expose the parent's endpoint or credentials again.
+            for k in (*POOL_ENV_VARS, *CLAUDE_BYPASS_ENV_VARS):
+                if k in os.environ:
+                    self._base_options.env[k] = ""
+                else:
+                    self._base_options.env.pop(k, None)
+
             await self._sync_egress_proxy()
+            self._check_egress_settings_conflict()
             opts = copy.copy(self._base_options)
             opts.env = dict(self._base_options.env or {})
             self._apply_egress_env(opts.env)
@@ -344,10 +362,8 @@ class PooledClient(ClaudeSDKClient):
             self._last_session_id = sid.strip()
 
     async def _flush_pending_cold_swap(self) -> None:
-        """Apply any deferred cold-swap or non-leader cold restart before a new query."""
-        if self._swap_mode != "cold":
-            return
-        if self._pending_cold_swap_reason is not None:
+        """Apply any deferred cold-swap or non-leader restart before a new query."""
+        if self._swap_mode == "cold" and self._pending_cold_swap_reason is not None:
             reason = self._pending_cold_swap_reason
             lease_gone = self._pending_cold_swap_lease_gone
             self._pending_cold_swap_reason = None
@@ -356,6 +372,7 @@ class PooledClient(ClaudeSDKClient):
             await self._cold_swap_account(reason=reason, lease_gone=lease_gone)
         elif self._pending_cold_restart:
             self._pending_cold_restart = False
+            self._restart_left_to_query = False
             async with self._swap_lock:
                 if self._dir is not None and self._lease_id is not None:
                     await self._restart_sdk_client()
@@ -652,27 +669,50 @@ class PooledClient(ClaudeSDKClient):
                     # past our cache). Guard on non-None so we never clobber a
                     # live cache with a torn/empty meta.
                     if meta.lease_id is not None:
-                        if self._swap_mode == "cold" and self._lease_id and meta.lease_id != self._lease_id:
-                            self._pending_cold_restart = True
+                        lease_changed = bool(self._lease_id and meta.lease_id != self._lease_id)
+                        token_updated = (
+                            meta.lease_id == self._lease_id
+                            and meta.token_expires_at
+                            and meta.token_expires_at != self._token_expires_at
+                        )
                         self._lease_id = meta.lease_id
                         self._lease_account = meta.account
                         self._lease_account_id = meta.account_id
                         self._token_expires_at = meta.token_expires_at
-                        if isinstance(meta.egress, dict):
+                        if isinstance(meta.egress, dict) or meta.egress is None:
                             self._egress_info = meta.egress
-                            if self._egress_proxy is not None:
-                                self._egress_proxy.update_egress(meta.egress)
-                        elif meta.egress is None:
-                            self._egress_info = None
+                        # A cold swap restarts the CLI; so must a hot one whose
+                        # new account is on the other side of the egress
+                        # boundary (or a lease bound mid-way): only a new
+                        # subprocess gets the proxy env added or removed.
+                        if (lease_changed and self._swap_mode == "cold") or self._egress_boundary_changed():
+                            self._pending_cold_restart = True
+                        if not self._pending_cold_restart:
+                            self._follow_lease_in_place(
+                                lease_changed=lease_changed, token_updated=bool(token_updated),
+                            )
+                        # Else the running CLI is still the previous account's
+                        # until its restart, which lays out the new lease's dir
+                        # and egress: its remaining requests must neither leave
+                        # through the new account's proxy nor carry its tokens.
                     # locked_meta already cleared dead-leader pids.
                     if meta.poll_leader is None and my_pid in (meta.holders or []):
                         meta.poll_leader = my_pid
                         promoted = True
-                if self._pending_cold_restart and not self._in_receive and not self._awaiting_response:
+                if (self._pending_cold_restart and not self._restart_left_to_query
+                        and not self._in_receive and not self._awaiting_response):
                     self._pending_cold_restart = False
-                    async with self._swap_lock:
-                        if self._dir is not None and self._lease_id is not None:
-                            await self._restart_sdk_client()
+                    try:
+                        async with self._swap_lock:
+                            if self._dir is not None and self._lease_id is not None:
+                                await self._restart_sdk_client()
+                    except Exception as e:  # noqa: BLE001
+                        # e.g. ConfigConflict: the next query() re-runs the
+                        # restart and raises it to the caller, rather than this
+                        # task dying and the caller seeing "not connected".
+                        log.warning("heartbeat: restart failed, retrying on next query: %s", e)
+                        self._pending_cold_restart = True
+                        self._restart_left_to_query = True
                 if promoted:
                     self._is_poll_leader = True
                     self._start_leader_tasks()
@@ -680,6 +720,26 @@ class PooledClient(ClaudeSDKClient):
                     return   # heartbeat's job done
         except asyncio.CancelledError:
             return
+
+    def _follow_lease_in_place(self, *, lease_changed: bool, token_updated: bool) -> None:
+        """Hand a non-leader's running CLI the shared lease's current state
+        without restarting it (no restart pending: same lease, or a hot swap
+        within the same egress mode)."""
+        if self._config_dir is not None and self._config_dir != self._dir:
+            if lease_changed:
+                # Hot swap: the full account identity, so tokens and
+                # .claude.json never mix across accounts.
+                with contextlib.suppress(OSError):
+                    self._mirror_auth_files_to_config_dir(self._config_dir)
+            elif token_updated:
+                # Same-lease refresh: only .credentials.json, so the running
+                # CLI's own .claude.json edits stay intact.
+                with contextlib.suppress(OSError):
+                    self._mirror_auth_files_to_config_dir(
+                        self._config_dir, files=(".credentials.json",),
+                    )
+        if self._egress_proxy is not None and isinstance(self._egress_info, dict):
+            self._egress_proxy.update_egress(self._egress_info, close_tunnels=lease_changed)
 
     # ============================================================ poll
     async def _poll_loop(self) -> None:
@@ -759,15 +819,30 @@ class PooledClient(ClaudeSDKClient):
                         "response (fields: %s)", sorted(new))
             return False
 
-        # Rewrite shared .credentials.json with the new access_token
-        # (keep existing refresh_token + scopes + subscriptionType).
+        # Rewrite shared .credentials.json AND only the current lease's active
+        # generation subdir (plus leader's own dir if distinct in hot-swap mode)
+        # so stale historical generation dirs are never overwritten with a newer
+        # account's access token.
         try:
             _patch_access_token(self._dir, new_access, new_exp)
+            patched_dirs: set[Path] = set()
+            active_gen = self._lease_config_dir_path(self._lease_id)
+            for cand_dir in (self._config_dir, active_gen):
+                if cand_dir is None or cand_dir == self._dir or not cand_dir.is_dir():
+                    continue
+                resolved = cand_dir.resolve()
+                if resolved not in patched_dirs:
+                    _patch_access_token(cand_dir, new_access, new_exp)
+                    patched_dirs.add(resolved)
         except OSError as e:
             log.warning("failed to update .credentials.json: %s", e)
             return False
 
         self._token_expires_at = new_exp
+        with contextlib.suppress(Exception):
+            async with locked_meta(self._dir) as meta:
+                if meta.lease_id == self._lease_id:
+                    meta.token_expires_at = new_exp
         if isinstance(new.get("egress"), dict):
             await self._update_egress_info(new["egress"])
         log.debug(
@@ -957,10 +1032,10 @@ class PooledClient(ClaudeSDKClient):
     async def _sync_egress_proxy(self) -> None:
         """Start, update, or stop the local split-routing egress proxy to match
         `self._egress_info`."""
-        if (
-            _egress_proxy.egress_disabled_by_env(os.environ)
-            or not _egress_proxy.is_valid_egress_payload(self._egress_info)
-        ):
+        use_egress = _egress_proxy.require_egress_or_raise(
+            self._egress_info, env=os.environ,
+        )
+        if not use_egress:
             if self._egress_proxy is not None:
                 with contextlib.suppress(Exception):
                     await self._egress_proxy.aclose()
@@ -968,13 +1043,66 @@ class PooledClient(ClaudeSDKClient):
             return
         assert self._egress_info is not None
         if self._egress_proxy is not None:
-            self._egress_proxy.update_egress(self._egress_info)
+            self._egress_proxy.update_egress(self._egress_info, close_tunnels=True)
             return
         proxy = _egress_proxy.LocalEgressProxy(self._egress_info, ambient_env=os.environ)
         await proxy.start()
         self._egress_proxy = proxy
 
+    def _check_egress_settings_conflict(self) -> None:
+        if self._egress_proxy is None or self._dir is None:
+            return
+        egress_cfg_err = check_claude_settings_conflicts(
+            self._config_dir or self._dir,
+            cwd=getattr(self, "_opt_cwd", None),
+            setting_sources=getattr(self, "_setting_sources", None),
+            explicit_settings=getattr(self, "_explicit_settings", ()),
+            check_egress_proxy=True,
+            egress_domains=(self._egress_info or {}).get("domains"),
+        )
+        if egress_cfg_err:
+            raise PoolError("ConfigConflict", egress_cfg_err)
+
     def _apply_egress_env(self, target_env: dict[str, str]) -> None:
+        # `ClaudeSDKClient` overlays `options.env` onto `os.environ`, so
+        # stripping only `target_env` would still leak an enclosing `sp-claude`'s
+        # `HTTPS_PROXY=http://sp:...@127.0.0.1:N` from `os.environ` onto an
+        # unbound child. Preserve any explicit non-sp-local proxy that the
+        # caller intentionally set in `target_env` (`options.env`), while
+        # masking (`""`) or restoring host proxy for parent `sp-claude` vars.
+        explicit_caller_proxies = {
+            k: v for k, v in target_env.items()
+            if k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
+            and v
+            and not _egress_proxy.is_sp_local_egress_proxy(v)
+        }
+        combined = {**os.environ, **target_env}
+        cleaned = _egress_proxy.strip_parent_sub_pool_proxy_env(combined)
+        proxy_keys = (
+            "HTTPS_PROXY", "https_proxy",
+            "HTTP_PROXY", "http_proxy",
+            "ALL_PROXY", "all_proxy",
+            "NO_PROXY", "no_proxy",
+            _egress_proxy.AMBIENT_PROXY_SAVED_ENV_VAR,
+            _egress_proxy.AMBIENT_HTTPS_PROXY_ENV_VAR,
+            _egress_proxy.AMBIENT_HTTP_PROXY_ENV_VAR,
+            _egress_proxy.AMBIENT_ALL_PROXY_ENV_VAR,
+            _egress_proxy.AMBIENT_NO_PROXY_ENV_VAR,
+        )
+        parent_had_egress = (
+            combined.get(_egress_proxy.AMBIENT_PROXY_SAVED_ENV_VAR) == "1"
+            or any(_egress_proxy.is_sp_local_egress_proxy(combined.get(k)) for k in proxy_keys[:6])
+        )
+        if parent_had_egress:
+            for k in proxy_keys:
+                if k in explicit_caller_proxies:
+                    target_env[k] = explicit_caller_proxies[k]
+                elif k in cleaned and cleaned[k]:
+                    target_env[k] = cleaned[k]
+                elif k in os.environ:
+                    target_env[k] = ""
+                else:
+                    target_env.pop(k, None)
         if self._egress_proxy is not None:
             overrides = self._egress_proxy.env_overrides(
                 {**os.environ, **target_env},
@@ -995,10 +1123,71 @@ class PooledClient(ClaudeSDKClient):
                     if meta.lease_id == self._lease_id:
                         meta.egress = egress_data
 
+    def _lease_config_dir_path(self, lease_id: str | None) -> Path:
+        assert self._dir is not None
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", (lease_id or "default").strip())[:48] or "default"
+        return self._dir / "generations" / f"lease-{safe}"
+
+    def _mirror_auth_files_to_config_dir(
+        self, dst: Path, *, files: tuple[str, ...] = (".credentials.json", ".claude.json"),
+    ) -> None:
+        assert self._dir is not None
+        dst.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(dst, 0o700)
+        for fname in files:
+            src_f = self._dir / fname
+            if not src_f.is_file():
+                continue
+            dst_f = dst / fname
+            fd, tmp_name = tempfile.mkstemp(dir=str(dst), prefix=f".{fname}.")
+            tmp = Path(tmp_name)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as out_f:
+                    out_f.write(src_f.read_bytes())
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            os.replace(tmp, dst_f)
+
+    def _prepare_lease_config_dir(self, lease_id: str | None) -> Path:
+        dst = self._lease_config_dir_path(lease_id)
+        self._mirror_auth_files_to_config_dir(dst)
+        return dst
+
+    def _copy_cloned_session_into(self, src_root: Path, dst_root: Path, new_sid: str) -> None:
+        """Copy ONLY the sanitized cloned transcript `<new_sid>.jsonl` (plus its
+        companion dir and `todos/<new_sid>*`) from `src_root` into `dst_root`."""
+        src_proj = src_root / "projects"
+        if src_proj.is_dir():
+            with contextlib.suppress(OSError):
+                for sub in src_proj.iterdir():
+                    if not sub.is_dir():
+                        continue
+                    cand = sub / f"{new_sid}.jsonl"
+                    if cand.is_file():
+                        dst_sub = dst_root / "projects" / sub.name
+                        dst_sub.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(cand, dst_sub / cand.name)
+                        comp = sub / new_sid
+                        if comp.is_dir():
+                            shutil.copytree(comp, dst_sub / new_sid, dirs_exist_ok=True)
+                        break
+        src_todos = src_root / "todos"
+        if src_todos.is_dir():
+            dst_todos = dst_root / "todos"
+            with contextlib.suppress(OSError):
+                for todo in src_todos.iterdir():
+                    if todo.is_file() and new_sid in todo.name:
+                        dst_todos.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(todo, dst_todos / todo.name)
+
     async def _restart_sdk_client(self, *, resume_session_id: str | None = None) -> None:
         """Close the current Claude subprocess (if running), clone its
-        transcript under a fresh UUID `sessionId`, and start a clean subprocess
-        resuming that new UUID (without `--fork-session`)."""
+        transcript under a fresh UUID `sessionId`, rotate to a fresh per-lease
+        `CLAUDE_CONFIG_DIR` generation subdir, and start a clean subprocess."""
         if self._sdk_inited:
             with contextlib.suppress(Exception):
                 await ClaudeSDKClient.__aexit__(self, None, None, None)
@@ -1007,20 +1196,51 @@ class PooledClient(ClaudeSDKClient):
         with contextlib.suppress(Exception):
             self._carried_usage = _usage.merge(self._carried_usage, self._usage.total())
 
+        prev_config_dir = self._config_dir
+        search_roots = [r for r in (prev_config_dir, self._dir) if r is not None]
         sid = resume_session_id or self._last_session_id
-        if not sid and self._dir is not None:
+        if not sid and search_roots:
             opt_cwd = getattr(self._base_options, "cwd", None)
-            sid = find_latest_claude_session_id(
-                self._dir, cwd=(str(opt_cwd) if opt_cwd else None),
-            )
+            for root in search_roots:
+                sid = find_latest_claude_session_id(
+                    root, cwd=(str(opt_cwd) if opt_cwd else None),
+                )
+                if sid:
+                    break
         new_sid = (
-            clone_claude_session_with_new_id(self._dir, old_session_id=sid)
-            if (sid and self._dir is not None) else None
+            clone_claude_session_with_new_id(*search_roots, old_session_id=sid)
+            if (sid and search_roots) else None
         )
 
+        # Rotate CLAUDE_CONFIG_DIR to a fresh per-lease subdir (new Keychain slot,
+        # clean statsig/telemetry/cache) and carry over ONLY the cloned transcript.
+        new_config_dir = self._prepare_lease_config_dir(self._lease_id) if self._dir is not None else None
+        if new_sid is not None and new_config_dir is not None:
+            for root in search_roots:
+                if root != new_config_dir:
+                    self._copy_cloned_session_into(root, new_config_dir, new_sid)
+        self._config_dir = new_config_dir
+        if prev_config_dir is not None and prev_config_dir != new_config_dir and prev_config_dir != self._dir:
+            # Default fail-safe (`False`): only remove the previous generation
+            # dir when we positively confirm no sibling holders share `self._dir`
+            # (otherwise another active holder may still be writing transcripts
+            # into `prev_config_dir`; the last holder cleans up `self._dir`).
+            safe_to_remove = False
+            if self._dir is not None:
+                with contextlib.suppress(Exception):
+                    async with locked_meta(self._dir) as meta:
+                        safe_to_remove = len(meta.holders or []) <= 1
+            if safe_to_remove:
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(prev_config_dir, ignore_errors=True)
+
         await self._sync_egress_proxy()
+        self._check_egress_settings_conflict()
         opts = copy.copy(self._base_options)
         opts.env = dict(self._base_options.env or {})
+        if self._config_dir is not None:
+            opts.env["CLAUDE_CONFIG_DIR"] = str(self._config_dir)
+            self._base_options.env["CLAUDE_CONFIG_DIR"] = str(self._config_dir)
         self._apply_egress_env(opts.env)
         if new_sid is not None:
             opts.resume = new_sid
@@ -1030,6 +1250,13 @@ class PooledClient(ClaudeSDKClient):
                 opts.continue_conversation = False
             self._last_session_id = new_sid
             self._resumed = True
+        else:
+            # Never resume Account A's old session ID on Account B if cloning failed.
+            if hasattr(opts, "resume"):
+                opts.resume = None
+            if hasattr(opts, "continue_conversation"):
+                opts.continue_conversation = False
+            self._resumed = False
         self._usage = _usage.ClaudeResults(resumed=self._resumed)
         ClaudeSDKClient.__init__(self, options=opts)
         self._sdk_inited = True
@@ -1053,7 +1280,12 @@ class PooledClient(ClaudeSDKClient):
             return swapped
 
     def _write_lease_files(
-        self, lease: dict, bundle: dict, *, account_changed: bool,
+        self,
+        lease: dict,
+        bundle: dict,
+        *,
+        account_changed: bool,
+        mirror_to_config_dir: bool = True,
     ) -> None:
         """Atomically sync `.claude.json` and `.credentials.json` for `lease`,
         rolling `.claude.json` back if writing `.credentials.json` fails."""
@@ -1064,6 +1296,13 @@ class PooledClient(ClaudeSDKClient):
         )
         try:
             write_credentials(self._dir, bundle)
+            if (
+                mirror_to_config_dir
+                and self._config_dir is not None
+                and self._config_dir != self._dir
+                and self._config_dir.is_dir()
+            ):
+                self._mirror_auth_files_to_config_dir(self._config_dir)
         except BaseException:
             if claude_changed:
                 restore_claude_config(self._dir, claude_snap)
@@ -1139,7 +1378,15 @@ class PooledClient(ClaudeSDKClient):
                     changed_account = (old_account_id != new_account_id
                                        if old_account_id is not None and new_account_id is not None
                                        else old_account != new_account)
-                    self._write_lease_files(lease, bundle, account_changed=changed_account)
+                    # During cold-swap, NEVER mirror the replacement account's
+                    # credentials into the old generation dir (`self._config_dir`)
+                    # because sibling holders may still be running on it; the new
+                    # generation dir is populated cleanly in `_restart_sdk_client`.
+                    self._write_lease_files(
+                        lease, bundle,
+                        account_changed=changed_account,
+                        mirror_to_config_dir=not cold_restart,
+                    )
                     new_egress = lease.get("egress") if isinstance(lease.get("egress"), dict) else None
                     meta.lease_id = new_lease_id
                     meta.account = new_account
@@ -1168,7 +1415,7 @@ class PooledClient(ClaudeSDKClient):
             if (cold_restart or need_egress_restart) and was_sdk_inited:
                 await self._restart_sdk_client()
             elif self._egress_proxy is not None and isinstance(self._egress_info, dict):
-                self._egress_proxy.update_egress(self._egress_info)
+                self._egress_proxy.update_egress(self._egress_info, close_tunnels=True)
             log.info("adopted sibling holder swap %s → %s (lease %s → %s)",
                      old_account, self._lease_account, old_lease_id, self._lease_id)
             return True
@@ -1178,7 +1425,7 @@ class PooledClient(ClaudeSDKClient):
         if (cold_restart or need_egress_restart) and was_sdk_inited:
             await self._restart_sdk_client()
         elif self._egress_proxy is not None and isinstance(self._egress_info, dict):
-            self._egress_proxy.update_egress(self._egress_info)
+            self._egress_proxy.update_egress(self._egress_info, close_tunnels=True)
         log.info("%s account %s → %s (lease %s → %s; reason: %s)",
                  "cold-swapped" if cold_restart else "health-swapped",
                  old_account, new_account, old_lease_id, new_lease_id, reason[:80])
@@ -1343,9 +1590,10 @@ def _patch_access_token(dir_: Path, new_access: str, new_expires_s: float) -> No
     nested = payload.setdefault("claudeAiOauth", {})
     nested["accessToken"] = new_access
     nested["expiresAt"] = int(new_expires_s * 1000)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dir_), prefix=".credentials.json.")
+    tmp = Path(tmp_name)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(payload, f, indent=2)
     except BaseException:

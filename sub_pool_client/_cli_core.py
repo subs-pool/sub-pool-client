@@ -21,8 +21,9 @@ import tempfile
 import time
 from contextlib import suppress
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 import click
@@ -39,11 +40,16 @@ from sub_pool_client._shared import (
     NO_SWAP_ENV_VAR,
     POOL_ENV_VARS,
     VALID_SWAP_MODES,
+    _SESSION_ID_RE,
     build_claude_cold_resume_args,
+    check_claude_settings_conflicts,
+    claude_project_dir_candidates,
     clone_claude_session_with_new_id,
     extract_cli_resume_session_id,
+    extract_cli_session_id,
     extract_session_id_from_line,
     find_latest_claude_session_id,
+    parse_claude_cli_settings_args,
     resolve_swap_mode,
     without_pool_env,
     LeaseRequestId,
@@ -1052,6 +1058,316 @@ def _is_per_session(name: str, provider: CliProvider) -> bool:
     )
 
 
+def _extract_transcript_error_text(obj: dict[str, Any]) -> str:
+    """Extract candidate API/rate-limit/verification error text from a Claude
+    transcript JSONL record. Only examines terminal error-marked records so
+    normal user prompts and Claude's own transient retry logs (`Retrying...`,
+    `retryAttempt`) never cool healthy accounts or restart an active TUI."""
+    # Transient retry telemetry (e.g. `type: "system", subtype: "api_error",
+    # retryAttempt: 1`) means Claude Code is still retrying on its own — never
+    # treat an in-progress retry as exhausted quota.
+    if (
+        obj.get("retryAttempt") is not None
+        or obj.get("retryInMs") is not None
+        or obj.get("maxRetries") is not None
+    ):
+        return ""
+    is_err = bool(obj.get("isApiErrorMessage") or obj.get("isError"))
+    rec_type = str(obj.get("type") or "").lower()
+    err_field = obj.get("error")
+    parts: list[str] = []
+    if isinstance(err_field, str) and err_field.strip():
+        parts.append(err_field.strip())
+    elif isinstance(err_field, dict):
+        for k in ("message", "type", "code"):
+            v = err_field.get(k)
+            if isinstance(v, str) and v.strip():
+                parts.append(v.strip())
+    # For `type: "system"`, require an explicit error marker (`isApiErrorMessage`
+    # / `isError` / `error`) so informational system messages never match.
+    if is_err or rec_type in ("error", "result") or parts:
+        msg = obj.get("message")
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                parts.append(content.strip())
+            elif isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                        parts.append(blk["text"].strip())
+        elif isinstance(msg, str) and msg.strip():
+            parts.append(msg.strip())
+        raw_content = obj.get("content")
+        if isinstance(raw_content, str) and raw_content.strip():
+            parts.append(raw_content.strip())
+        raw_result = obj.get("result")
+        if isinstance(raw_result, str) and raw_result.strip():
+            parts.append(raw_result.strip())
+    joined = " ".join(p for p in parts if p)
+    low = joined.lower()
+    if "retrying" in low and "portal.anthropic.com/verify" not in low and "has disabled" not in low:
+        return ""
+    return joined
+
+
+def _parse_transcript_timestamp(raw: Any) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _read_claude_pid_session(session_dir: Path, child_pid: int) -> tuple[str | None, str | None]:
+    """Read Claude Code's live per-process session file (`sessions/<pid>.json`).
+
+    Claude Code writes `{"pid": ..., "sessionId": "<uuid>", "cwd": "..."}` for
+    each running process and updates it in place on `/clear` or `/resume`.
+    Reading this single path is O(1) and strictly scoped to our own child PID.
+    """
+    path = session_dir / "sessions" / f"{child_pid}.json"
+    try:
+        with path.open("rb") as f:
+            raw = f.read(1 << 16).decode("utf-8", errors="replace")
+        obj = json.loads(raw)
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(obj, dict):
+        return None, None
+    sid = obj.get("sessionId")
+    if not isinstance(sid, str) or not _SESSION_ID_RE.match(sid.strip()):
+        return None, None
+    sess_cwd = obj.get("cwd")
+    return sid.strip(), (sess_cwd.strip() if isinstance(sess_cwd, str) and sess_cwd.strip() else None)
+
+
+def scan_claude_transcript_error_line(
+    line: str,
+    *,
+    account_blocked: Callable[[str], str | None] | None = None,
+    quota_exhausted: Callable[[str], bool] | None = None,
+    expected_session_id: str | None = None,
+    min_timestamp: float | None = None,
+) -> tuple[str, str] | None:
+    """Inspect a single Claude transcript `.jsonl` line for upstream rate-limit
+    (429 / 5h limit) or account-block (verification / org-disabled) errors.
+    Returns `(error_code, sample_text)` or `None`."""
+    s = (line or "").strip()
+    if not s or not s.startswith("{"):
+        return None
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if expected_session_id:
+        rec_sid = obj.get("sessionId")
+        if isinstance(rec_sid, str) and rec_sid.strip() and rec_sid.strip() != expected_session_id:
+            return None
+    if min_timestamp is not None:
+        rec_ts = _parse_transcript_timestamp(obj.get("timestamp"))
+        if rec_ts is not None and rec_ts < min_timestamp:
+            return None
+    text = _extract_transcript_error_text(obj)
+    if not text:
+        return None
+    if account_blocked is not None:
+        with suppress(Exception):
+            code = account_blocked(text) or account_blocked(f"API Error: {text}")
+            if code:
+                return code, text[:240]
+    if quota_exhausted is not None:
+        with suppress(Exception):
+            if quota_exhausted(text):
+                return "RateLimit", text[:240]
+    return None
+
+
+async def _watch_claude_transcript_errors(
+    session_dir: Path,
+    *,
+    started_at: float,
+    current: dict,
+    provider: CliProvider,
+    pool: PoolHTTP,
+    on_swap_needed: Callable[[dict], Awaitable[Any]],
+    slog: _session_log.SessionLog,
+    child_pid: int | None = None,
+    cwd: str | None = None,
+    initial_session_id: str | None = None,
+    on_session_id: Callable[[str], None] | None = None,
+    poll_interval_s: float = 2.0,
+    trigger_swap: bool = True,
+) -> None:
+    """Tail ONLY this child process's own Claude session `.jsonl` transcript in
+    interactive TUI mode (`watch_output=False`) so 5h rate-limit / 429 and
+    verification blocks are reported within ~2s without ever scanning the
+    shared `projects/` tree or misattributing a sibling session's errors.
+
+    Attribution follows `ClaudeTranscripts` (`_usage.py`):
+    1. Read `$CLAUDE_CONFIG_DIR/sessions/<child_pid>.json` (O(1) single open)
+       for the child's authoritative current `sessionId` (tracking `/clear` and
+       `/resume` automatically), falling back to an explicit CLI `--resume` /
+       `--session-id` before the PID file appears.
+    2. Resolve `<sid>.jsonl` in O(1) directly under `projects/<cwd-slug>/`
+       and cache the path per `sid` (1 `stat()` per poll tick). A bounded
+       one-shot fallback scan across `projects/*/<sid>.jsonl` only runs once
+       per `sid` when a resumed session lives in a different project slug.
+    3. If neither `sessions/<child_pid>.json` nor an explicit CLI session ID
+       is known, stay silent (fail-safe: never read another session's file).
+    """
+    proj_root = session_dir / "projects"
+    offsets: dict[Path, int] = {}
+    resolved_paths: dict[str, Path] = {}
+    fallback_searched: set[str] = set()
+    reported: set[tuple[str, str]] = set()
+    first_pid_sid: str | None = None
+    last_notified_sid: str | None = None
+
+    def _resolve_transcript(sid: str, sess_cwd: str | None, *, allow_fallback: bool) -> Path | None:
+        cached = resolved_paths.get(sid)
+        if cached is not None:
+            if cached.is_file():
+                return cached
+            resolved_paths.pop(sid, None)
+        if not proj_root.is_dir():
+            return None
+        fname = f"{sid}.jsonl"
+        slugs: list[str] = []
+        for c in (sess_cwd, cwd):
+            for slug in claude_project_dir_candidates(c):
+                if slug not in slugs:
+                    slugs.append(slug)
+        for slug in slugs:
+            cand = proj_root / slug / fname
+            if cand.is_file():
+                resolved_paths[sid] = cand
+                return cand
+        # Never scan the shared `projects/` tree on every poll. Only run a
+        # single one-shot lookup per `sid` when either this is a resumed /
+        # switched session that may live under a different repo's slug, or no
+        # `cwd` slug is available at all.
+        if (
+            sid not in fallback_searched
+            and (allow_fallback or not slugs)
+        ):
+            fallback_searched.add(sid)
+            with suppress(OSError):
+                with os.scandir(proj_root) as it:
+                    for entry in it:
+                        if not entry.is_dir():
+                            continue
+                        cand_str = os.path.join(entry.path, fname)
+                        if os.path.isfile(cand_str):
+                            cand = Path(cand_str)
+                            resolved_paths[sid] = cand
+                            return cand
+        return None
+
+    # Baseline an explicitly resumed/seeded session file at EOF before polling
+    # so historical errors from prior runs are never re-reported on this lease.
+    if initial_session_id and _SESSION_ID_RE.match(initial_session_id):
+        init_path = _resolve_transcript(initial_session_id, cwd, allow_fallback=True)
+        if init_path is not None:
+            with suppress(OSError):
+                offsets[init_path] = init_path.stat().st_size
+
+    while True:
+        await asyncio.sleep(poll_interval_s)
+        pid_sid: str | None = None
+        sess_cwd: str | None = None
+        if child_pid is not None:
+            pid_sid, sess_cwd = _read_claude_pid_session(session_dir, child_pid)
+            if pid_sid is not None and first_pid_sid is None:
+                first_pid_sid = pid_sid
+        sid = pid_sid or (
+            initial_session_id
+            if initial_session_id and _SESSION_ID_RE.match(initial_session_id)
+            else None
+        )
+        if not sid:
+            continue
+        if on_session_id is not None and sid != last_notified_sid:
+            last_notified_sid = sid
+            with suppress(Exception):
+                on_session_id(sid)
+
+        switched_or_resumed = (
+            sid == initial_session_id
+            or (first_pid_sid is not None and sid != first_pid_sid)
+        )
+        p = _resolve_transcript(sid, sess_cwd, allow_fallback=switched_or_resumed)
+        if p is None:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if p not in offsets:
+            if st.st_mtime < started_at - 1.0:
+                offsets[p] = st.st_size
+                continue
+            offsets[p] = 0
+        prev_off = offsets[p]
+        if st.st_size <= prev_off:
+            if st.st_size < prev_off:
+                offsets[p] = st.st_size
+            continue
+        max_read = 256 * 1024
+        try:
+            with p.open("rb") as f:
+                f.seek(prev_off)
+                chunk = f.read(min(st.st_size - prev_off, max_read))
+        except OSError:
+            continue
+        if not chunk:
+            continue
+        last_nl = chunk.rfind(b"\n")
+        if last_nl >= 0:
+            complete = chunk[:last_nl + 1]
+            offsets[p] = prev_off + len(complete)
+        elif len(chunk) >= max_read:
+            complete = chunk
+            offsets[p] = prev_off + len(chunk)
+        else:
+            # Wait for the trailing newline of a half-written JSONL line.
+            continue
+        for raw_line in complete.decode("utf-8", errors="replace").splitlines():
+            hit = scan_claude_transcript_error_line(
+                raw_line,
+                account_blocked=provider.account_blocked,
+                quota_exhausted=provider.quota_exhausted,
+                expected_session_id=sid,
+                min_timestamp=started_at - 2.0,
+            )
+            if hit is None:
+                continue
+            code, sample = hit
+            lease_id = current["lease"]["lease_id"]
+            dedupe_key = (lease_id, code)
+            if dedupe_key in reported:
+                continue
+            reported.add(dedupe_key)
+            slog.event(
+                "tui_transcript_error",
+                code=code,
+                sample=_session_log.sample(sample),
+            )
+            with suppress(Exception):
+                await pool.report_error(lease_id, code, sample)
+            if trigger_swap:
+                with suppress(Exception):
+                    await on_swap_needed({"reason": f"tui {code}: {sample[:80]}"})
+
+
 def _scrub_credentials(session_dir: Path, provider: CliProvider) -> None:
     """Immediately delete the leased credential file (and any `.tmp` scratch)
     so credentials never linger on disk if subsequent cleanup is interrupted."""
@@ -1969,6 +2285,9 @@ async def run_session(
     )
     _sessions_on_start(provider.name)
     prev_sighup = None
+    prev_sigterm = None
+    with suppress(ValueError, OSError):
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
     if hasattr(signal, "SIGHUP"):
         with suppress(ValueError, OSError):
             prev_sighup = signal.getsignal(signal.SIGHUP)
@@ -1983,6 +2302,7 @@ async def run_session(
     # before `try:` so early returns (e.g. initial lease 503) never trip
     # UnboundLocalError in the outer `finally:`.
     pending_cold_lease_outer: dict | None = None
+    terminate_requested = False
     skill_sync_task: asyncio.Task[str] | None = None
     try:
         try:
@@ -2040,7 +2360,7 @@ async def run_session(
         cold_swaps_done = 0
 
         async def _run_once(run_args: tuple[str, ...]) -> tuple[int, str | None, float]:
-            nonlocal usage, pending_cold_lease_outer
+            nonlocal usage, pending_cold_lease_outer, terminate_requested
             lease = current["lease"]
             session_root = Path(tempfile.mkdtemp(prefix=f"sp-{provider.name}-"))
             _write_session_pid(session_root)
@@ -2147,13 +2467,29 @@ async def run_session(
                 # standalone gateway is active). Routes only Anthropic domains
                 # through the gateway (strict fail-closed) and leaves all
                 # developer traffic (git/npm/pip/localhost) untouched.
-                if (
-                    provider.name == "claude"
-                    and proxy is None
-                    and mitm is None
-                    and not _egress_proxy.egress_disabled_by_env(os.environ)
-                    and _egress_proxy.is_valid_egress_payload(lease.get("egress"))
-                ):
+                # Always strip any inherited parent sp-claude loopback proxy
+                # first so a nested unbound session never leaks through the
+                # parent account's static ISP proxy (RT-O2 / P0-4).
+                if provider.name == "claude" and proxy is None and mitm is None:
+                    env = _egress_proxy.strip_nested_egress_proxy_env(env)
+                egress_proxy: "_egress_proxy.LocalEgressProxy | None" = None
+                use_egress = False
+                if provider.name == "claude" and proxy is None and mitm is None:
+                    use_egress = _egress_proxy.require_egress_or_raise(
+                        lease.get("egress"), env=os.environ,
+                    )
+                if use_egress:
+                    explicit_s, sources_s = parse_claude_cli_settings_args(child_args)
+                    egress_cfg_err = check_claude_settings_conflicts(
+                        session_dir,
+                        setting_sources=sources_s,
+                        explicit_settings=explicit_s,
+                        check_egress_proxy=True,
+                        egress_domains=lease["egress"].get("domains"),
+                    )
+                    if egress_cfg_err:
+                        raise _egress_proxy.EgressRequiredError(egress_cfg_err)
+
                     def _on_egress_tunnel_error(
                         target_host: str, target_port: int, exc: Exception,
                     ) -> None:
@@ -2204,6 +2540,8 @@ async def run_session(
                 elif provider.credential_env is not None:
                     env.update(provider.credential_env(lease))
 
+                if terminate_requested:
+                    return 143, observed_sid, started_at
                 watch_output = _auth_watch.should_watch()
                 _pipe = asyncio.subprocess.PIPE if watch_output else None
                 started_at = time.time()
@@ -2218,12 +2556,23 @@ async def run_session(
 
                 loop = asyncio.get_running_loop()
                 installed_signals: list[int] = []
+
+                def _on_term_signal(sig_num: int) -> None:
+                    nonlocal terminate_requested
+                    if sig_num in (signal.SIGTERM, getattr(signal, "SIGHUP", -1)):
+                        terminate_requested = True
+                    _forward(proc, sig_num)
+
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                     try:
-                        loop.add_signal_handler(sig, lambda s=sig: _forward(proc, s))
+                        loop.add_signal_handler(sig, lambda s=sig: _on_term_signal(s))
                     except (NotImplementedError, RuntimeError):
                         continue
                     installed_signals.append(sig)
+                if terminate_requested:
+                    # Arrived after the pre-spawn check, before the handlers
+                    # above: the child never got it.
+                    _forward(proc, signal.SIGTERM)
 
                 refresh_wake = asyncio.Event()
                 swap_lock = asyncio.Lock()
@@ -2347,6 +2696,8 @@ async def run_session(
                         and egress_proxy is None
                         and not _egress_proxy.egress_disabled_by_env(os.environ)
                     ):
+                        if pending_cold_lease_outer is not None:
+                            return STOP_WATCHING
                         new_lease = await _acquire_cold_replacement(
                             pool, current["lease"], provider,
                             account=chosen_account,
@@ -2355,6 +2706,10 @@ async def run_session(
                         )
                         if new_lease is None:
                             return False
+                        if pending_cold_lease_outer is not None:
+                            with suppress(Exception):
+                                await pool.release(new_lease["lease_id"])
+                            return STOP_WATCHING
                         if _egress_proxy.is_valid_egress_payload(new_lease.get("egress")):
                             pending_cold_lease_outer = new_lease
                             click.echo(
@@ -2368,7 +2723,16 @@ async def run_session(
                                     t.cancel()
                             if proc.returncode is None:
                                 _forward(proc, signal.SIGTERM)
-                            return True
+                                async def _escalate_hot_kill() -> None:
+                                    await asyncio.sleep(5.0)
+                                    if proc.returncode is None:
+                                        with suppress(ProcessLookupError, OSError):
+                                            proc.kill()
+                                aux.append(asyncio.create_task(
+                                    _escalate_hot_kill(),
+                                    name=f"sp-{provider.name}-hotkill",
+                                ))
+                            return STOP_WATCHING
                         # Unbound -> unbound: apply via shared swap helper so
                         # same-lease detection, identity-aware credential write,
                         # and write-failure lease cleanup match swap_credentials.
@@ -2394,12 +2758,12 @@ async def run_session(
                         )
                         if egress_proxy is not None:
                             if _egress_proxy.is_valid_egress_payload(new.get("egress")):
-                                egress_proxy.update_egress(new["egress"])
+                                egress_proxy.update_egress(new["egress"], close_tunnels=True)
                             else:
-                                # Hot-swap proxied -> unbound: switch local proxy
-                                # to passthrough so the child won't 407 after
-                                # the old lease is released.
-                                egress_proxy.set_passthrough(True)
+                                # Hot-swap proxied -> unbound: sever existing
+                                # keep-alive tunnels on Account A's ISP proxy
+                                # and switch local proxy to passthrough.
+                                egress_proxy.set_passthrough(True, close_tunnels=True)
                         refresh_wake.set()
                         if verbose:
                             log.info(
@@ -2494,6 +2858,32 @@ async def run_session(
                 if meter is not None:
                     aux.append(asyncio.create_task(
                         _poll_usage(meter), name=f"sp-{provider.name}-usage",
+                    ))
+                if (
+                    not watch_output
+                    and provider.name == "claude"
+                    and (provider.quota_exhausted is not None or provider.account_blocked is not None)
+                ):
+                    def _record_tui_sid(sid: str) -> None:
+                        nonlocal observed_sid
+                        observed_sid = sid
+
+                    aux.append(asyncio.create_task(
+                        _watch_claude_transcript_errors(
+                            session_dir,
+                            started_at=started_at,
+                            current=current,
+                            provider=provider,
+                            pool=pool,
+                            on_swap_needed=on_swap_needed,
+                            slog=slog,
+                            child_pid=proc.pid,
+                            cwd=_cwd(),
+                            initial_session_id=extract_cli_session_id(child_args),
+                            on_session_id=_record_tui_sid,
+                            trigger_swap=(cold_swap_active or live_swap),
+                        ),
+                        name=f"sp-{provider.name}-tui-transcript-watch",
                     ))
                 if watch_output:
                     async def _auth_report(code: str, message: str) -> None:
@@ -2702,16 +3092,37 @@ async def run_session(
                             log.info("session usage: %d in / %d out tokens",
                                      usage["input_tokens"], usage["output_tokens"])
                 finally:
-                    # Keep SIGHUP neutralized through the entire cleanup and
-                    # lease-release phase so a closing terminal / SSH drop never
-                    # kills us mid-cleanup with SIG_DFL (#254).
-                    sighup_val = getattr(signal, "SIGHUP", None)
+                    # Keep SIGHUP and SIGTERM neutralized during cleanup so
+                    # credentials are scrubbed and leases released cleanly,
+                    # while recording `terminate_requested` so the outer cold-
+                    # swap loop exits immediately instead of spawning a new child.
+                    neutralize_sigs = {
+                        sig for sig in (getattr(signal, "SIGHUP", None), getattr(signal, "SIGTERM", None))
+                        if sig is not None
+                    }
+
+                    def _mark_terminate(*_: Any) -> None:
+                        nonlocal terminate_requested
+                        terminate_requested = True
+
                     for sig in installed_signals:
                         with suppress(NotImplementedError, RuntimeError):
-                            if sig == sighup_val:
-                                loop.add_signal_handler(sig, lambda: None)
-                            else:
-                                loop.remove_signal_handler(sig)
+                            loop.remove_signal_handler(sig)
+                        if sig not in neutralize_sigs:
+                            continue
+                        # A plain handler, not the loop's: the loop runs its
+                        # handlers only between iterations, and the cold-swap
+                        # gap (release, transcript clone, next setup) has long
+                        # synchronous stretches, so a SIGTERM there would be
+                        # seen only once the next child was already running.
+                        # Python runs this one at the next bytecode. Stays in
+                        # place until the next child's handlers replace it, or
+                        # run_session restores the original.
+                        try:
+                            signal.signal(sig, _mark_terminate)
+                        except (ValueError, OSError):  # not the main thread
+                            with suppress(NotImplementedError, RuntimeError):
+                                loop.add_signal_handler(sig, _mark_terminate)
                     pool.on_key_rejected = None
                     refresher.cancel()
                     watcher.cancel()
@@ -2784,7 +3195,7 @@ async def run_session(
             exit_code, observed_sid, run_started_at = await _run_once(
                 current_args,
             )
-            if pending_cold_lease_outer is None:
+            if pending_cold_lease_outer is None or terminate_requested:
                 return 128 - exit_code if exit_code < 0 else exit_code
             # Promote the replacement lease before releasing the old one so the
             # outer finally always cleans up the live lease if anything fails.
@@ -2795,6 +3206,8 @@ async def run_session(
             usage = None
             current["lease"] = next_lease
             await pool.release(old_lease_id, usage=old_usage)
+            if terminate_requested:
+                return 143
 
             # Clone the transcript under a brand-new UUID sessionId so the
             # restarted claude process resumes full conversation history via
@@ -2806,11 +3219,17 @@ async def run_session(
                 clone_claude_session_with_new_id(home_dir, old_session_id=old_sid)
                 if old_sid else None
             )
+            if terminate_requested:
+                return 143
             known_session_id = new_sid or old_sid
             current_args = build_claude_cold_resume_args(
                 prompt_args, new_sid, scripted=not interactive,
             )
             cold_swaps_done += 1
+    except _egress_proxy.EgressRequiredError as e:
+        slog.event("egress_required_error", message=_session_log.sample(str(e)))
+        _safe_echo(f"[sp-{provider.name}] {e}", err=True)
+        return 2
     except BaseException as e:
         slog.event("session_error", **_session_log.error_fields(e))
         raise
@@ -2838,6 +3257,11 @@ async def run_session(
             if prev_sighup is not None:
                 with suppress(ValueError, OSError):
                     signal.signal(signal.SIGHUP, prev_sighup)
+        with suppress(NotImplementedError, RuntimeError):
+            asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
+        if prev_sigterm is not None:
+            with suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
         if provider.name in _COLLECTED:
             _sessions.trigger_background_sync()
 
