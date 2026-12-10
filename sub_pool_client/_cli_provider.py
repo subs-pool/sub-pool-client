@@ -898,8 +898,11 @@ CODEX = CliProvider(
     usage=_usage.CodexCliUsage,
     scripted_args=_exec_subcommand,
     # Newer codex builds store Unix domain sockets under $CODEX_HOME/app-server-daemon
-    # and refuse to start if that path is a symlink. Keep it strictly per-session.
-    private_entries=("app-server-daemon",),
+    # and $CODEX_HOME/app-server-control (refusing to start if either is a symlink)
+    # and unpack daemon release binaries under $CODEX_HOME/packages (refusing to
+    # overwrite mismatched releases across CLI builds or concurrent sessions).
+    # Keep all three strictly per-session.
+    private_entries=("app-server-daemon", "app-server-control", "packages"),
 )
 
 

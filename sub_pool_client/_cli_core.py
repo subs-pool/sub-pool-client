@@ -1658,6 +1658,43 @@ def _cleanup_claude_transient_daemon(
     return True
 
 
+_CODEX_DAEMON_MARKERS: tuple[str, ...] = ("app-server-daemon", "app-server-control")
+
+
+def _cleanup_codex_transient_daemon(
+    bin_path: str, session_dir: Path, *,
+    slog: "_session_log.SessionLog | None" = None,
+) -> bool:
+    """Stop any Codex managed `app-server` daemon bound to this ephemeral
+    `session_dir` before closing `LocalEgressProxy` and removing the temp dir.
+
+    Zero overhead for `codex exec` or `--no-daemon` runs where neither marker
+    directory was created.
+    """
+    if not any((session_dir / m).exists() for m in _CODEX_DAEMON_MARKERS):
+        return False
+    stop_env = dict(os.environ)
+    stop_env["CODEX_HOME"] = str(session_dir)
+    stop_res: subprocess.CompletedProcess[str] | None = None
+    with suppress(Exception):
+        stop_res = subprocess.run(
+            [bin_path, "app-server", "daemon", "stop"],
+            env=stop_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    stopped = False
+    if stop_res is not None and stop_res.returncode == 0:
+        out = f"{stop_res.stdout or ''}\n{stop_res.stderr or ''}".lower()
+        stopped = "notrunning" not in out and "not running" not in out
+    if stopped and slog is not None:
+        slog.event("codex_daemon_stopped", daemon_stopped=True)
+    return stopped
+
+
 def _session_copy_wins(entry: Path, dst: Path, since: float | None) -> bool:
     """`entry` (a session's copy) should replace the existing file `dst`: the
     session wrote it (mtime >= `since`, the session's start) and nothing has
@@ -3244,6 +3281,10 @@ async def run_session(
                 if provider.name == "claude":
                     _cleanup_claude_transient_daemon(
                         bin_path, session_root, session_dir, slog=slog,
+                    )
+                elif provider.name == "codex":
+                    _cleanup_codex_transient_daemon(
+                        bin_path, session_dir, slog=slog,
                     )
                 if proxy is not None:
                     with suppress(Exception):
