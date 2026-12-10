@@ -1743,6 +1743,8 @@ def commit_session_to_home(
     for entry in session_dir.iterdir():
         if _is_per_session(entry.name, provider):
             continue
+        if provider.name == "codex" and _egress_proxy.is_session_private_codex_config(entry):
+            continue
         if entry.is_symlink():
             continue
         dst = home / entry.name
@@ -1947,7 +1949,8 @@ class PoolHTTP:
     async def lease(self, provider: CliProvider, *,
                     account: str | None = None,
                     user_id: str | None = None,
-                    required_model: str | None = None) -> dict:
+                    required_model: str | None = None,
+                    require_unbound_egress: bool = False) -> dict:
         body: dict[str, Any] = dict(provider.lease_body_extras)
         body["request_id"] = self._lease_rid.value
         if account:
@@ -1960,6 +1963,8 @@ class PoolHTTP:
             body["allow_degraded"] = True
         if self._interactive:
             body["interactive"] = True
+        if require_unbound_egress:
+            body["require_unbound_egress"] = True
         r = await self._send("POST", "/credentials/lease", json=body)
         r.raise_for_status()
         self._lease_rid.retire()
@@ -2149,20 +2154,33 @@ async def _acquire_cold_replacement(
     account: str | None,
     required_model: str | None,
     lease_gone: bool = False,
+    require_unbound_egress: bool = False,
+    failure_reason_out: list[str] | None = None,
 ) -> dict | None:
     """Lease a replacement account for a clean cold-restart swap.
 
     Returns the new lease dict when a usable replacement was acquired, or None
     when the pool has no candidate (503 / transient error / same account while
     the current lease is still alive), releasing any duplicate lease so nothing
-    leaks."""
+    leaks. When `failure_reason_out` is provided, appends `"egress_required"`
+    if the pool specifically refused because no unbound account remained."""
     old_lease_id = old_lease.get("lease_id")
     old_acct_id = old_lease.get("pool_account_id")
     try:
         new_lease = await pool.lease(
-            provider, account=account, required_model=required_model,
+            provider,
+            account=account,
+            required_model=required_model,
+            require_unbound_egress=require_unbound_egress,
         )
     except httpx.HTTPStatusError as e:
+        body_low = (e.response.text or "")[:300].lower()
+        if (
+            failure_reason_out is not None
+            and e.response.status_code == 503
+            and ("require an egress proxy" in body_low or "no unbound" in body_low)
+        ):
+            failure_reason_out.append("egress_required")
         log.info("cold swap deferred: pool returned %s: %s",
                  e.response.status_code, e.response.text[:120])
         return None
@@ -2464,32 +2482,33 @@ async def run_session(
                                  " (via your proxy)" if upstream else "")
                 # Per-session loopback split-routing egress proxy (when the
                 # leased account has a static egress proxy bound and the
-                # standalone gateway is active). Routes only Anthropic domains
-                # through the gateway (strict fail-closed) and leaves all
-                # developer traffic (git/npm/pip/localhost) untouched.
-                # Always strip any inherited parent sp-claude loopback proxy
-                # first so a nested unbound session never leaks through the
-                # parent account's static ISP proxy (RT-O2 / P0-4).
-                if provider.name == "claude" and proxy is None and mitm is None:
+                # standalone gateway is active). Routes only provider domains
+                # (Anthropic for Claude, OpenAI/ChatGPT for Codex) through the
+                # gateway (strict fail-closed) and leaves all developer traffic
+                # (git/npm/pip/localhost) untouched.
+                # Always strip any inherited parent sp-claude/sp-codex loopback
+                # proxy first so a nested unbound session never leaks through
+                # the parent account's static ISP proxy (RT-O2 / P0-4).
+                if provider.name in ("claude", "codex") and proxy is None and mitm is None:
                     env = _egress_proxy.strip_nested_egress_proxy_env(env)
                 egress_proxy: "_egress_proxy.LocalEgressProxy | None" = None
                 use_egress = False
-                if provider.name == "claude" and proxy is None and mitm is None:
+                if provider.name in ("claude", "codex") and proxy is None and mitm is None:
                     use_egress = _egress_proxy.require_egress_or_raise(
                         lease.get("egress"), env=os.environ,
                     )
                 if use_egress:
-                    explicit_s, sources_s = parse_claude_cli_settings_args(child_args)
-                    egress_cfg_err = check_claude_settings_conflicts(
-                        session_dir,
-                        setting_sources=sources_s,
-                        explicit_settings=explicit_s,
-                        check_egress_proxy=True,
-                        egress_domains=lease["egress"].get("domains"),
-                    )
-                    if egress_cfg_err:
-                        raise _egress_proxy.EgressRequiredError(egress_cfg_err)
-
+                    if provider.name == "claude":
+                        explicit_s, sources_s = parse_claude_cli_settings_args(child_args)
+                        egress_cfg_err = check_claude_settings_conflicts(
+                            session_dir,
+                            setting_sources=sources_s,
+                            explicit_settings=explicit_s,
+                            check_egress_proxy=True,
+                            egress_domains=lease["egress"].get("domains"),
+                        )
+                        if egress_cfg_err:
+                            raise _egress_proxy.EgressRequiredError(egress_cfg_err)
                     def _on_egress_tunnel_error(
                         target_host: str, target_port: int, exc: Exception,
                     ) -> None:
@@ -2521,6 +2540,16 @@ async def run_session(
                             lease["egress"].get("gateway_url"),
                             egress_proxy.region or "-",
                         )
+                    if provider.name == "codex":
+                        # Disable Codex's fail-open system proxy fallback in BOTH
+                        # a session-private `$CODEX_HOME/config.toml` (read by
+                        # the interactive TUI's managed `app-server` daemon,
+                        # which does NOT inherit `-c` CLI flags) and CLI args so
+                        # neither `codex exec` nor interactive TUI leaks direct IP.
+                        _egress_proxy.write_codex_egress_config(
+                            session_dir, home_dir / "config.toml",
+                        )
+                        child_args = [*_egress_proxy.CODEX_EGRESS_CLI_FLAGS, *child_args]
 
                 # Swap policy:
                 #   - "cold" (Claude default): cleanly terminate child, clone
@@ -2688,9 +2717,69 @@ async def run_session(
                     nonlocal pending_cold_lease_outer
                     old_account = current["lease"].get("account")
                     # Hot-swap crossing unbound -> proxied cannot inject
-                    # HTTPS_PROXY into an already-running child; escalate to a
-                    # clean cold-restart so the new account's traffic never
-                    # leaks out of the host's direct IP.
+                    # HTTPS_PROXY into an already-running child:
+                    #   - For Claude (which has UUID transcript-clone resume),
+                    #     escalate to a clean cold-restart so the new account
+                    #     never leaks out of the host's direct IP.
+                    #   - For Codex (no seamless mid-turn restart without
+                    #     losing TUI state or re-running `codex exec`), request
+                    #     a same-class unbound replacement; if only proxied
+                    #     accounts remain, defer cleanly and advise restarting.
+                    if (
+                        provider.name == "codex"
+                        and egress_proxy is None
+                        and not _egress_proxy.egress_disabled_by_env(os.environ)
+                    ):
+                        fail_reasons: list[str] = []
+                        new_lease = await _acquire_cold_replacement(
+                            pool, current["lease"], provider,
+                            account=chosen_account,
+                            required_model=model or required_model,
+                            lease_gone=bool(health.get("lease_gone")),
+                            require_unbound_egress=True,
+                            failure_reason_out=fail_reasons,
+                        )
+                        if new_lease is None:
+                            if "egress_required" in fail_reasons:
+                                lease_id = current["lease"]["lease_id"]
+                                if lease_id not in swap_disabled_notified:
+                                    swap_disabled_notified.add(lease_id)
+                                    _safe_echo(
+                                        "[sp-codex] account became unhealthy; no unbound replacement "
+                                        "available (remaining accounts require an egress proxy) — "
+                                        "restart sp-codex to switch safely.",
+                                        err=True,
+                                    )
+                            return False
+                        if _egress_proxy.is_valid_egress_payload(new_lease.get("egress")):
+                            # Older server ignored `require_unbound_egress`:
+                            # never write a proxied account's token into an
+                            # unbound process (would leak host IP).
+                            with suppress(Exception):
+                                await pool.release(new_lease["lease_id"])
+                            lease_id = current["lease"]["lease_id"]
+                            if lease_id not in swap_disabled_notified:
+                                swap_disabled_notified.add(lease_id)
+                                _safe_echo(
+                                    "[sp-codex] account became unhealthy; replacement requires an "
+                                    "egress proxy — restart sp-codex to switch safely.",
+                                    err=True,
+                                )
+                            return False
+                        try:
+                            await apply_swap_lease(
+                                pool, current, new_lease, session_dir, provider,
+                            )
+                        except NoSwapAvailable as e:
+                            if verbose:
+                                log.info("swap skipped: %s", e)
+                            slog.event("swap", result="none", from_account=old_account,
+                                       reason=_session_log.sample(str(e)))
+                            return False
+                        refresh_wake.set()
+                        slog.event("swap", result="ok", from_account=old_account,
+                                   reason=_session_log.sample(health.get("reason") or "unhealthy"))
+                        return True
                     if (
                         provider.name == "claude"
                         and egress_proxy is None
@@ -3166,6 +3255,11 @@ async def run_session(
                     with suppress(Exception):
                         await egress_proxy.aclose()
                 _scrub_credentials(session_dir, provider)
+                if provider.name == "codex":
+                    cfg_path = session_dir / "config.toml"
+                    if _egress_proxy.is_session_private_codex_config(cfg_path):
+                        with suppress(OSError):
+                            cfg_path.unlink()
                 # Inspect this process's private `session_dir` BEFORE merging
                 # into shared `home_dir` so concurrent `sp-claude` sessions in
                 # the same repository never pick up each other's transcript.
@@ -3209,22 +3303,27 @@ async def run_session(
             if terminate_requested:
                 return 143
 
-            # Clone the transcript under a brand-new UUID sessionId so the
-            # restarted claude process resumes full conversation history via
-            # `--resume <new_uuid>` without `--fork-session` or session linkage.
-            old_sid = observed_sid or find_latest_claude_session_id(
-                home_dir, since=run_started_at - 1.0, cwd=_cwd(),
-            )
-            new_sid = (
-                clone_claude_session_with_new_id(home_dir, old_session_id=old_sid)
-                if old_sid else None
-            )
-            if terminate_requested:
-                return 143
-            known_session_id = new_sid or old_sid
-            current_args = build_claude_cold_resume_args(
-                prompt_args, new_sid, scripted=not interactive,
-            )
+            if provider.name == "claude":
+                # Clone the transcript under a brand-new UUID sessionId so the
+                # restarted claude process resumes full conversation history via
+                # `--resume <new_uuid>` without `--fork-session` or session linkage.
+                old_sid = observed_sid or find_latest_claude_session_id(
+                    home_dir, since=run_started_at - 1.0, cwd=_cwd(),
+                )
+                new_sid = (
+                    clone_claude_session_with_new_id(home_dir, old_session_id=old_sid)
+                    if old_sid else None
+                )
+                if terminate_requested:
+                    return 143
+                known_session_id = new_sid or old_sid
+                current_args = build_claude_cold_resume_args(
+                    prompt_args, new_sid, scripted=not interactive,
+                )
+            else:
+                if terminate_requested:
+                    return 143
+                current_args = prompt_args
             cold_swaps_done += 1
     except _egress_proxy.EgressRequiredError as e:
         slog.event("egress_required_error", message=_session_log.sample(str(e)))

@@ -83,6 +83,222 @@ DEFAULT_NO_PROXY_ENTRIES: tuple[str, ...] = (
     "::1",
     ".local",
 )
+# Codex CLI defaults `features.system_proxy_fallback = true`, which falls back
+# to OS system proxy resolution (returning Direct when no OS proxy is set) on
+# bootstrap proxy errors or 5s timeouts. Passing these CLI `-c` overrides
+# forces strict fail-closed `HTTPS_PROXY` routing with zero direct-IP leaks.
+CODEX_EGRESS_CLI_FLAGS: tuple[str, ...] = (
+    "-c",
+    "features.system_proxy_fallback=false",
+    "-c",
+    "features.respect_system_proxy=false",
+)
+CODEX_EGRESS_CONFIG_MARKER = "# sub-pool: session-private egress config"
+_CODEX_EGRESS_FEATURE_KEYS = ("system_proxy_fallback", "respect_system_proxy")
+_TOML_TABLE_RE = re.compile(
+    r"^\s*(?:\[\[\s*([^\[\]]+?)\s*\]\]|\[\s*([^\[\]]+?)\s*\])\s*(?:#.*)?$"
+)
+_TOML_FEATURES_INLINE_RE = re.compile(r"^(\s*features\s*=\s*\{)(.*?)(\}\s*(?:#.*)?)$")
+_TOML_PROFILE_FEATURES_RE = re.compile(
+    r'^(?:profiles\.(?:"[^"]+"|\'[^\']+\'|[^.\s]+)\.features)$'
+)
+_CODEX_EGRESS_MINIMAL_CONFIG = (
+    CODEX_EGRESS_CONFIG_MARKER
+    + "\n[features]\n"
+    + "system_proxy_fallback = false\n"
+    + "respect_system_proxy = false\n"
+)
+
+
+def _codex_egress_config_valid(toml_text: str) -> bool:
+    """Validate patched TOML when `tomllib` is available (Python 3.11+).
+
+    Ensures the document parses cleanly and enforces both egress flags as
+    `False` in `[features]` (and not overridden to `True` in any profile).
+    """
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        return True
+    try:
+        data = tomllib.loads(toml_text)
+    except Exception:  # noqa: BLE001
+        return False
+    feats = data.get("features")
+    if not isinstance(feats, dict):
+        return False
+    if feats.get("system_proxy_fallback") is not False:
+        return False
+    if feats.get("respect_system_proxy") is not False:
+        return False
+    profiles = data.get("profiles")
+    if isinstance(profiles, dict):
+        for pval in profiles.values():
+            if not isinstance(pval, dict):
+                continue
+            pf = pval.get("features")
+            if isinstance(pf, dict):
+                if pf.get("system_proxy_fallback") is True or pf.get("respect_system_proxy") is True:
+                    return False
+    return True
+
+
+def patch_codex_egress_config_toml(raw: str) -> str:
+    """Return a TOML config string enforcing `system_proxy_fallback = false`
+    and `respect_system_proxy = false` in `[features]` (and any
+    `[profiles.<p>.features]` table).
+
+    Required for Codex's interactive TUI managed `app-server` daemon, which
+    reads `$CODEX_HOME/config.toml` and does not inherit `-c` CLI flags.
+    Preserves all other user settings cleanly without mutating the source file.
+    Validates with `tomllib` (Python 3.11+) and falls back to a minimal
+    fail-closed config if the patched document is invalid or misses either flag.
+    """
+    lines = raw.splitlines()
+    out: list[str] = []
+    current_table: str | None = None
+    in_features_table = False
+    in_profile_features_table = False
+    injected_in_features = False
+    handled_inline_features = False
+    has_top_level_dotted_features = False
+    first_table_out_idx: int | None = None
+
+    def _emit_overrides() -> None:
+        out.append("system_proxy_fallback = false")
+        out.append("respect_system_proxy = false")
+
+    for line in lines:
+        if line.strip() == CODEX_EGRESS_CONFIG_MARKER:
+            continue
+        m_tbl = _TOML_TABLE_RE.match(line)
+        if m_tbl is not None:
+            if in_features_table and not injected_in_features:
+                _emit_overrides()
+                injected_in_features = True
+            elif in_profile_features_table:
+                _emit_overrides()
+            if first_table_out_idx is None:
+                first_table_out_idx = len(out)
+            is_array_table = m_tbl.group(1) is not None
+            tbl_name = (m_tbl.group(1) if is_array_table else m_tbl.group(2)).strip()
+            current_table = tbl_name
+            in_features_table = (not is_array_table) and (tbl_name == "features")
+            in_profile_features_table = (not is_array_table) and bool(
+                _TOML_PROFILE_FEATURES_RE.match(tbl_name)
+            )
+            out.append(line)
+            continue
+
+        if current_table is None:
+            stripped = line.lstrip()
+            # Strip top-level dotted overrides like `features.system_proxy_fallback = true`.
+            if any(
+                re.match(r"^features\." + re.escape(k) + r"\s*=", stripped)
+                for k in _CODEX_EGRESS_FEATURE_KEYS
+            ):
+                continue
+            if re.match(r"^features\.[^=#\n]+=", stripped):
+                has_top_level_dotted_features = True
+            # Handle top-level inline table: `features = { ... }`.
+            m_inline = _TOML_FEATURES_INLINE_RE.match(line)
+            if m_inline is not None:
+                prefix, body, suffix = m_inline.groups()
+                parts = [p.strip() for p in body.split(",") if p.strip()]
+                kept = [
+                    p for p in parts
+                    if not any(
+                        re.match(r"^" + re.escape(k) + r"\s*=", p)
+                        for k in _CODEX_EGRESS_FEATURE_KEYS
+                    )
+                ]
+                kept.append("system_proxy_fallback = false")
+                kept.append("respect_system_proxy = false")
+                out.append(f"{prefix} {', '.join(kept)} {suffix}")
+                handled_inline_features = True
+                continue
+
+        if in_features_table or in_profile_features_table:
+            stripped = line.lstrip()
+            if any(
+                re.match(r"^" + re.escape(k) + r"\s*=", stripped)
+                for k in _CODEX_EGRESS_FEATURE_KEYS
+            ):
+                continue
+
+        out.append(line)
+
+    if in_features_table and not injected_in_features:
+        _emit_overrides()
+        injected_in_features = True
+    elif in_profile_features_table:
+        _emit_overrides()
+
+    if not injected_in_features and not handled_inline_features:
+        if has_top_level_dotted_features:
+            # Top-level `features.<key> = ...` already implicitly defines the
+            # `features` table; declaring `[features]` afterwards is a TOML
+            # duplicate-table error, so emit dotted keys at top level instead.
+            insert_at = first_table_out_idx if first_table_out_idx is not None else len(out)
+            out[insert_at:insert_at] = [
+                "features.system_proxy_fallback = false",
+                "features.respect_system_proxy = false",
+            ]
+        else:
+            if out and out[-1].strip():
+                out.append("")
+            out.append("[features]")
+            _emit_overrides()
+
+    result = CODEX_EGRESS_CONFIG_MARKER + "\n" + "\n".join(out) + "\n"
+    if not _codex_egress_config_valid(result):
+        log.warning(
+            "codex egress config.toml validation failed after patching; "
+            "falling back to minimal fail-closed config",
+        )
+        return _CODEX_EGRESS_MINIMAL_CONFIG
+    return result
+
+
+def write_codex_egress_config(
+    codex_home: Path,
+    source_config: Path | None = None,
+) -> Path:
+    """Write a session-private `config.toml` under `codex_home` disabling
+    Codex's fail-open system proxy fallback.
+
+    Never writes through a symlink: if `codex_home/config.toml` is a symlink
+    to the user's persistent config, reads the existing text, unlinks the
+    symlink, and atomically writes a private regular file in `codex_home`.
+    """
+    dst = codex_home / "config.toml"
+    raw = ""
+    read_from = source_config if (source_config is not None and source_config.is_file()) else (
+        dst if dst.is_file() else None
+    )
+    if read_from is not None:
+        with suppress(OSError):
+            raw = read_from.read_text(encoding="utf-8")
+    patched = patch_codex_egress_config_toml(raw)
+    if dst.is_symlink():
+        dst.unlink()
+    tmp = dst.with_name(f".config.toml.sp-tmp-{os.getpid()}")
+    tmp.write_text(patched, encoding="utf-8")
+    os.replace(tmp, dst)
+    return dst
+
+
+def is_session_private_codex_config(path: Path) -> bool:
+    """True if `path` is a session-private Codex `config.toml` written by
+    `write_codex_egress_config` (must never be committed back to user home)."""
+    if path.name != "config.toml" or path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            first = f.readline(128)
+    except OSError:
+        return False
+    return first.strip() == CODEX_EGRESS_CONFIG_MARKER
 NO_EGRESS_ENV_VAR = "SUB_POOL_NO_EGRESS"
 HARBOR_ENV_VAR = "SUB_POOL_HARBOR"
 SYNC_TZ_ENV_VAR = "SUB_POOL_EGRESS_SYNC_TZ"

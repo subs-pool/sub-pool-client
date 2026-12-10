@@ -31,7 +31,7 @@ from typing import Any
 import httpx
 
 from sub_pool_client._client_id import client_headers
-from sub_pool_client import _usage
+from sub_pool_client import _egress_proxy, _usage
 from sub_pool_client._health_watcher import HealthWatcher
 from sub_pool_client._shared import (
     shielded_cleanup,
@@ -116,6 +116,8 @@ class PooledCodexClient:
         self._heartbeat_task: asyncio.Task | None = None
         self._is_poll_leader: bool = False
         self._key_rejected = False
+        self._egress_info: dict | None = None
+        self._egress_proxy: _egress_proxy.LocalEgressProxy | None = None
         # Set by a health swap to interrupt the poll loop's (possibly very long,
         # Codex tokens run ~10 days) sleep so it reschedules against the NEW
         # account's token expiry.
@@ -134,6 +136,12 @@ class PooledCodexClient:
         self._dir = shared_dir(key)
         self._entered_at = time.time()
         await self._join_or_acquire_lease()
+        try:
+            await self._sync_egress_proxy()
+        except BaseException:
+            await shielded_cleanup(self._leave_lease(None),
+                                   self._http.aclose() if self._owned_http else None)
+            raise
         if self._is_poll_leader:
             self._start_leader_tasks()
         # Every holder runs the heartbeat — cheap, and takes over
@@ -160,8 +168,12 @@ class PooledCodexClient:
                 except (asyncio.CancelledError, Exception):
                     pass
                 setattr(self, attr, None)
-        await shielded_cleanup(self._leave_lease(exc),
-                               self._http.aclose() if self._owned_http else None)
+        await shielded_cleanup(
+            self._egress_proxy.aclose() if self._egress_proxy is not None else None,
+            self._leave_lease(exc),
+            self._http.aclose() if self._owned_http else None,
+        )
+        self._egress_proxy = None
 
     @property
     def codex_home(self) -> Path:
@@ -171,10 +183,16 @@ class PooledCodexClient:
 
     @property
     def env(self) -> dict[str, str]:
-        env = without_pool_env(os.environ)
+        env = _egress_proxy.strip_nested_egress_proxy_env(without_pool_env(os.environ))
         env["CODEX_HOME"] = str(self.codex_home)
         # Avoid an ambient API key taking precedence over the leased auth.json.
         env.pop("OPENAI_API_KEY", None)
+        if self._egress_proxy is not None:
+            env.update(self._egress_proxy.env_overrides(
+                env,
+                sync_tz=_egress_proxy.should_sync_tz(os.environ),
+                sync_locale=_egress_proxy.should_sync_locale(os.environ),
+            ))
         return env
 
     @property
@@ -239,7 +257,10 @@ class PooledCodexClient:
         The returned process is already started; callers decide how to read
         stdout/stderr and wait.
         """
-        cmd = [self._codex_bin, "exec"]
+        cmd = [self._codex_bin]
+        if self._egress_proxy is not None:
+            cmd.extend(_egress_proxy.CODEX_EGRESS_CLI_FLAGS)
+        cmd.append("exec")
         if model:
             cmd += ["--model", model]
         if cwd is not None:
@@ -272,6 +293,7 @@ class PooledCodexClient:
                     self._lease_account = meta.account
                     self._lease_account_id = meta.account_id
                     self._token_expires_at = meta.token_expires_at
+                    self._egress_info = meta.egress if isinstance(meta.egress, dict) else None
                     meta.holders.append(my_pid)
                     # locked_meta cleared dead-pid leaders, so poll_leader is
                     # either a live pid or None. Claim leadership right away
@@ -305,10 +327,12 @@ class PooledCodexClient:
                 self._lease_account_id = lease.get("pool_account_id")
                 self._lease_request_id = lease.get("request_id")
                 self._token_expires_at = float(lease.get("token_expires_at") or 0.0)
+                self._egress_info = lease.get("egress") if isinstance(lease.get("egress"), dict) else None
                 meta.lease_id = self._lease_id
                 meta.account = self._lease_account
                 meta.account_id = self._lease_account_id
                 meta.token_expires_at = self._token_expires_at
+                meta.egress = self._egress_info
                 meta.holders = [my_pid]
                 meta.poll_leader = my_pid
                 # Dates the shared session: rollouts are only read from here on.
@@ -366,10 +390,18 @@ class PooledCodexClient:
                 promoted = False
                 async with locked_meta(self._dir) as meta:
                     if meta.lease_id is not None:
+                        lease_changed = meta.lease_id != self._lease_id
                         self._lease_id = meta.lease_id
                         self._lease_account = meta.account
                         self._lease_account_id = meta.account_id
                         self._token_expires_at = meta.token_expires_at
+                        if isinstance(meta.egress, dict):
+                            self._egress_info = meta.egress
+                            if self._egress_proxy is not None:
+                                self._egress_proxy.update_egress(meta.egress, close_tunnels=lease_changed)
+                        elif meta.egress is None and self._egress_proxy is not None:
+                            self._egress_info = None
+                            self._egress_proxy.set_passthrough(True, close_tunnels=lease_changed)
                     if meta.poll_leader is None and my_pid in (meta.holders or []):
                         meta.poll_leader = my_pid
                         promoted = True
@@ -445,6 +477,8 @@ class PooledCodexClient:
                     continue
 
                 self._token_expires_at = new_exp
+                if isinstance(new.get("egress"), dict):
+                    await self._update_egress_info(new["egress"])
                 log.debug(
                     "rotated codex access_token for lease %s (exp=%s)",
                     self._lease_id, new_exp,
@@ -482,6 +516,7 @@ class PooledCodexClient:
         watcher = HealthWatcher(
             fetch=self._fetch_health,
             on_unhealthy=self._on_unhealthy,
+            on_healthy=self._on_healthy,
             interval_s=self._health_interval_s,
         )
         try:
@@ -520,6 +555,51 @@ class PooledCodexClient:
         for t in tasks:
             t.cancel()
 
+    async def _sync_egress_proxy(self) -> None:
+        use_egress = _egress_proxy.require_egress_or_raise(
+            self._egress_info, env=os.environ,
+        )
+        if not use_egress:
+            if self._egress_proxy is not None:
+                with contextlib.suppress(Exception):
+                    await self._egress_proxy.aclose()
+                self._egress_proxy = None
+            return
+        assert self._egress_info is not None
+        if self._dir is not None:
+            _egress_proxy.write_codex_egress_config(self._dir)
+        if self._egress_proxy is not None:
+            self._egress_proxy.update_egress(self._egress_info, close_tunnels=True)
+            return
+        proxy = _egress_proxy.LocalEgressProxy(self._egress_info, ambient_env=os.environ)
+        await proxy.start()
+        self._egress_proxy = proxy
+
+    async def _update_egress_info(self, egress_data: dict, *, close_tunnels: bool = False) -> None:
+        if not _egress_proxy.is_valid_egress_payload(egress_data):
+            return
+        self._egress_info = egress_data
+        if self._egress_proxy is not None:
+            self._egress_proxy.update_egress(egress_data, close_tunnels=close_tunnels)
+        if self._dir is not None:
+            with contextlib.suppress(Exception):
+                async with locked_meta(self._dir) as meta:
+                    if meta.lease_id == self._lease_id:
+                        meta.egress = egress_data
+
+    async def _on_healthy(self, health: dict) -> None:
+        if "egress" in health:
+            if isinstance(health["egress"], dict):
+                await self._update_egress_info(health["egress"])
+            elif health["egress"] is None and self._egress_proxy is not None:
+                self._egress_info = None
+                self._egress_proxy.set_passthrough(True)
+                if self._dir is not None:
+                    with contextlib.suppress(Exception):
+                        async with locked_meta(self._dir) as meta:
+                            if meta.lease_id == self._lease_id:
+                                meta.egress = None
+
     async def _on_unhealthy(self, health: dict) -> None:
         await self._swap_account(
             reason=str(health.get("reason") or "unhealthy"),
@@ -537,12 +617,16 @@ class PooledCodexClient:
         old_lease_id = self._lease_id
         old_account = self._lease_account
         old_account_id = self._lease_account_id
+        unbound_only = self._egress_proxy is None and not _egress_proxy.egress_disabled_by_env(os.environ)
         try:
             # Our own request_id, never the caller's: the pool dedupes by it and
             # would hand back the current (unhealthy) lease, making the swap a
             # silent no-op forever. It survives a failed attempt, so a POST that
             # timed out after the pool committed it is handed back next tick.
-            lease = await self._post_lease(self._lease_rid.value)
+            lease = await self._post_lease(
+                self._lease_rid.value,
+                require_unbound_egress=unbound_only,
+            )
         except PoolError as e:
             log.info("codex health swap deferred: new lease failed: %s", e)
             return
@@ -554,6 +638,15 @@ class PooledCodexClient:
         new_account_id = lease.get("pool_account_id")
         if not isinstance(auth_json, dict) or not new_lease_id:
             log.warning("codex health swap: lease response missing auth_json; keeping current")
+            await self._release_swap_dup(new_lease_id, old_lease_id)
+            return
+        new_egress = lease.get("egress") if isinstance(lease.get("egress"), dict) else None
+        if unbound_only and _egress_proxy.is_valid_egress_payload(new_egress):
+            log.info(
+                "codex health swap deferred: replacement %s requires an egress proxy "
+                "(re-enter PooledCodexClient to switch safely)",
+                new_account,
+            )
             await self._release_swap_dup(new_lease_id, old_lease_id)
             return
         # Same-account guard keys on the immutable server account_id, NOT the
@@ -593,11 +686,19 @@ class PooledCodexClient:
                 meta.account = new_account
                 meta.account_id = new_account_id
                 meta.token_expires_at = new_exp
+                meta.egress = new_egress
                 self._lease_id = new_lease_id
                 self._lease_account = new_account
                 self._lease_account_id = new_account_id
                 self._lease_request_id = lease.get("request_id")
                 self._token_expires_at = new_exp
+                self._egress_info = new_egress
+                if self._egress_proxy is not None:
+                    if _egress_proxy.is_valid_egress_payload(new_egress):
+                        assert new_egress is not None
+                        self._egress_proxy.update_egress(new_egress, close_tunnels=True)
+                    else:
+                        self._egress_proxy.set_passthrough(True, close_tunnels=True)
                 self._poll_wake.set()
                 committed = True
         finally:
@@ -617,7 +718,9 @@ class PooledCodexClient:
         if new_lease_id and new_lease_id != old_lease_id:
             await asyncio.shield(self._delete_lease(new_lease_id, None))
 
-    async def _post_lease(self, request_id: str) -> dict:
+    async def _post_lease(
+        self, request_id: str, *, require_unbound_egress: bool = False,
+    ) -> dict:
         body: dict[str, Any] = {"provider": "codex", "request_id": request_id}
         if self._user_id:
             body["user_id"] = self._user_id
@@ -625,6 +728,8 @@ class PooledCodexClient:
             body["required_model"] = self._required_model
         if self._required_features:
             body["required_features"] = list(self._required_features)
+        if require_unbound_egress:
+            body["require_unbound_egress"] = True
         try:
             r = await self._http.post(
                 f"{self._pool_url}/credentials/lease",
