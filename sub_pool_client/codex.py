@@ -185,8 +185,10 @@ class PooledCodexClient:
     def env(self) -> dict[str, str]:
         env = _egress_proxy.strip_nested_egress_proxy_env(without_pool_env(os.environ))
         env["CODEX_HOME"] = str(self.codex_home)
-        # Avoid an ambient API key taking precedence over the leased auth.json.
-        env.pop("OPENAI_API_KEY", None)
+        # Avoid ambient API keys or custom base URLs bypassing the leased
+        # auth.json or routing the leased token outside the egress proxy.
+        for k in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CHATGPT_BASE_URL", "CODEX_API_KEY"):
+            env.pop(k, None)
         if self._egress_proxy is not None:
             env.update(self._egress_proxy.env_overrides(
                 env,
@@ -258,7 +260,34 @@ class PooledCodexClient:
         stdout/stderr and wait.
         """
         cmd = [self._codex_bin]
-        if self._egress_proxy is not None:
+        # Fail-closed mid-session guard: if the lease gained a required static
+        # egress proxy after entry (or the sidecar wasn't started yet), spin it
+        # up now before launching `codex exec` so traffic never leaks via host IP.
+        if (
+            (self._egress_proxy is None or self._egress_proxy.passthrough)
+            and _egress_proxy.require_egress_or_raise(self._egress_info, env=os.environ)
+        ):
+            await self._sync_egress_proxy()
+            if self._egress_proxy is None or self._egress_proxy.passthrough:
+                raise _egress_proxy.EgressRequiredError(
+                    "codex egress proxy is required for this lease but is not running"
+                )
+        if self._egress_proxy is not None and not self._egress_proxy.passthrough:
+            effective_cwd = (
+                Path(cwd) if cwd is not None
+                else (_egress_proxy.extract_codex_cd_arg(extra_args) or Path.cwd())
+            )
+            cfg_files = (self._dir / "config.toml",) if self._dir is not None else ()
+            conflicts = _egress_proxy.check_codex_egress_conflicts(
+                extra_args,
+                domains=self._egress_proxy.domains,
+                cwd=effective_cwd,
+                config_files=cfg_files,
+            )
+            if conflicts:
+                raise _egress_proxy.EgressRequiredError(
+                    "codex egress proxy conflict: " + "; ".join(conflicts)
+                )
             cmd.extend(_egress_proxy.CODEX_EGRESS_CLI_FLAGS)
         cmd.append("exec")
         if model:
@@ -388,6 +417,7 @@ class PooledCodexClient:
                     continue
                 my_pid = os.getpid()
                 promoted = False
+                need_egress_sync = False
                 async with locked_meta(self._dir) as meta:
                     if meta.lease_id is not None:
                         lease_changed = meta.lease_id != self._lease_id
@@ -399,12 +429,21 @@ class PooledCodexClient:
                             self._egress_info = meta.egress
                             if self._egress_proxy is not None:
                                 self._egress_proxy.update_egress(meta.egress, close_tunnels=lease_changed)
+                            else:
+                                need_egress_sync = True
                         elif meta.egress is None and self._egress_proxy is not None:
                             self._egress_info = None
                             self._egress_proxy.set_passthrough(True, close_tunnels=lease_changed)
                     if meta.poll_leader is None and my_pid in (meta.holders or []):
                         meta.poll_leader = my_pid
                         promoted = True
+                if need_egress_sync and self._egress_proxy is None:
+                    try:
+                        await self._sync_egress_proxy()
+                    except _egress_proxy.EgressRequiredError as exc:
+                        log.error("codex heartbeat: required egress proxy unavailable: %s", exc)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("codex heartbeat: failed to start egress proxy: %s", exc)
                 if promoted:
                     self._is_poll_leader = True
                     self._start_leader_tasks()
@@ -581,6 +620,11 @@ class PooledCodexClient:
         self._egress_info = egress_data
         if self._egress_proxy is not None:
             self._egress_proxy.update_egress(egress_data, close_tunnels=close_tunnels)
+        elif _egress_proxy.require_egress_or_raise(egress_data, env=os.environ):
+            # Account was bound to a static egress proxy mid-session while this
+            # client started unbound: spin up LocalEgressProxy + config.toml now
+            # so subsequent `exec()` calls route through the ISP proxy.
+            await self._sync_egress_proxy()
         if self._dir is not None:
             with contextlib.suppress(Exception):
                 async with locked_meta(self._dir) as meta:
@@ -593,7 +637,7 @@ class PooledCodexClient:
                 await self._update_egress_info(health["egress"])
             elif health["egress"] is None and self._egress_proxy is not None:
                 self._egress_info = None
-                self._egress_proxy.set_passthrough(True)
+                self._egress_proxy.set_passthrough(True, close_tunnels=True)
                 if self._dir is not None:
                     with contextlib.suppress(Exception):
                         async with locked_meta(self._dir) as meta:
@@ -617,6 +661,10 @@ class PooledCodexClient:
         old_lease_id = self._lease_id
         old_account = self._lease_account
         old_account_id = self._lease_account_id
+        # Only restrict to unbound accounts when this client has no local proxy
+        # yet; if a proxy already exists (including passthrough), it can switch
+        # back to proxied mode seamlessly and sibling holders spin up their own
+        # proxy in `_heartbeat_loop` when `meta.egress` gains a required proxy.
         unbound_only = self._egress_proxy is None and not _egress_proxy.egress_disabled_by_env(os.environ)
         try:
             # Our own request_id, never the caller's: the pool dedupes by it and

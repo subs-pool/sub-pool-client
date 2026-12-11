@@ -867,6 +867,12 @@ CLAUDE = CliProvider(
         "daemon.log",
         "daemon.status.json",
         "daemon.json",
+        "backups",
+        "debug",
+        "stats-cache.json",
+        "session-env",
+        "paste-cache",
+        "shell-snapshots",
     ),
     home_subdir="claude-home",
     bypass_env_vars=CLAUDE_BYPASS_ENV_VARS,
@@ -890,9 +896,20 @@ CODEX = CliProvider(
     default_bin="codex",
     config_dir_env="CODEX_HOME",
     cred_filename="auth.json",
-    cred_skip_prefixes=("auth.json",),
+    # Keep per-session auth and runtime logs isolated while preserving
+    # `state_*` / `memories_*` / `thread_history_*` so `codex resume` and
+    # cross-session memories continue working across sessions.
+    cred_skip_prefixes=(
+        "auth.json",
+        "logs_",
+    ),
     home_subdir="codex-home",
-    bypass_env_vars=("OPENAI_API_KEY",),
+    bypass_env_vars=(
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "CHATGPT_BASE_URL",
+        "CODEX_API_KEY",
+    ),
     lease_body_extras={"provider": "codex"},
     write_credentials=_write_codex_auth,
     usage=_usage.CodexCliUsage,
@@ -901,8 +918,18 @@ CODEX = CliProvider(
     # and $CODEX_HOME/app-server-control (refusing to start if either is a symlink)
     # and unpack daemon release binaries under $CODEX_HOME/packages (refusing to
     # overwrite mismatched releases across CLI builds or concurrent sessions).
-    # Keep all three strictly per-session.
-    private_entries=("app-server-daemon", "app-server-control", "packages"),
+    # Also keep per-install identity (`installation_id`) and transient runtime
+    # artifacts (`shell_snapshots`, `thread-writer-locks`, `tmp`) strictly
+    # per-session so pooled Codex accounts never share a persistent device UUID.
+    private_entries=(
+        "app-server-daemon",
+        "app-server-control",
+        "packages",
+        "installation_id",
+        "shell_snapshots",
+        "thread-writer-locks",
+        "tmp",
+    ),
 )
 
 

@@ -1072,7 +1072,7 @@ def _extract_transcript_error_text(obj: dict[str, Any]) -> str:
         or obj.get("maxRetries") is not None
     ):
         return ""
-    is_err = bool(obj.get("isApiErrorMessage") or obj.get("isError"))
+    is_err = bool(obj.get("isApiErrorMessage") or obj.get("isError") or obj.get("is_error"))
     rec_type = str(obj.get("type") or "").lower()
     err_field = obj.get("error")
     parts: list[str] = []
@@ -1085,12 +1085,13 @@ def _extract_transcript_error_text(obj: dict[str, Any]) -> str:
                 parts.append(v.strip())
         if not parts and isinstance(err_field.get("status"), (int, float)) and int(err_field["status"]) == 401:
             parts.append("HTTP 401")
-    # For `type: "system"`, require an explicit error marker (`isApiErrorMessage`
-    # / `isError` / `error`) so informational system messages never match.
-    # For `type: "result"`, skip records explicitly marked `is_error: False`.
+    # For `type: "system"` and `type: "result"`, require an explicit error
+    # marker (`isApiErrorMessage` / `isError` / `is_error` / `error` / error subtype)
+    # so normal assistant output mentioning error phrases never false-positives.
+    subtype = str(obj.get("subtype") or "").lower()
     if rec_type == "result" and obj.get("is_error") is False and not is_err and not parts:
         return ""
-    if is_err or rec_type in ("error", "result") or parts:
+    if is_err or rec_type == "error" or parts or (rec_type == "result" and subtype.startswith("error")):
         msg = obj.get("message")
         if isinstance(msg, dict):
             content = msg.get("content")
@@ -1250,7 +1251,17 @@ def scan_claude_transcript_error_line(
                 return code, text[:240]
     if quota_exhausted is not None:
         with suppress(Exception):
-            if quota_exhausted(text):
+            if quota_exhausted(text) or quota_exhausted(f"API Error: {text}"):
+                return "RateLimit", text[:240]
+            # Real Claude Code `isApiErrorMessage: true` JSONL records often
+            # carry `"error": "rate_limit"` or `{"type": "rate_limit_error"}`
+            # prepended before the message text, which shifts the prefix.
+            err_field = obj.get("error")
+            is_err = bool(obj.get("isApiErrorMessage") or obj.get("isError") or obj.get("is_error"))
+            if is_err and (
+                (isinstance(err_field, str) and err_field.strip().lower() in ("rate_limit", "rate_limit_error"))
+                or (isinstance(err_field, dict) and str(err_field.get("type") or "").lower() in ("rate_limit", "rate_limit_error"))
+            ):
                 return "RateLimit", text[:240]
     if detect_auth and _looks_like_claude_transcript_auth_error(text, obj):
         return CLAUDE_AUTH_ERROR_CODE, text[:240]
@@ -2067,6 +2078,8 @@ def commit_home_overlay(
             try:
                 if not dst.exists() and not dst.is_symlink():
                     shutil.move(str(entry), str(dst))
+                elif entry.is_dir() and dst.is_dir() and not dst.is_symlink():
+                    _merge_into(entry, dst, since)
                 elif _session_copy_wins(entry, dst, since):
                     # In place: the real HOME's file may be a user's symlink
                     # into a dotfiles repo, which a rename would replace.
@@ -2589,6 +2602,12 @@ async def run_session(
                     session_dir = build_home_overlay(
                         session_root, real_home, provider.home_overlay)
                 setup_session_dir(home_dir, session_dir, provider)
+                # Refresh `session_since` after first-run home seeding so
+                # seeded files' ctime/mtime do not beat atomic saves from this
+                # session (PR #263).
+                session_since = time.time()
+                session_meta["started"] = session_since
+                _write_session_meta(session_root, session_meta)
                 provider.write_credentials(
                     session_dir / provider.cred_filename, lease,
                 )
@@ -2695,6 +2714,18 @@ async def run_session(
                         )
                         if egress_cfg_err:
                             raise _egress_proxy.EgressRequiredError(egress_cfg_err)
+                    elif provider.name == "codex":
+                        codex_cwd = _egress_proxy.extract_codex_cd_arg(child_args) or Path.cwd()
+                        codex_conflicts = _egress_proxy.check_codex_egress_conflicts(
+                            child_args,
+                            domains=lease["egress"].get("domains") or _egress_proxy.DEFAULT_CODEX_EGRESS_DOMAINS,
+                            cwd=codex_cwd,
+                            config_files=(session_dir / "config.toml",),
+                        )
+                        if codex_conflicts:
+                            raise _egress_proxy.EgressRequiredError(
+                                "codex egress proxy conflict: " + "; ".join(codex_conflicts)
+                            )
                     def _on_egress_tunnel_error(
                         target_host: str, target_port: int, exc: Exception,
                     ) -> None:
@@ -3025,20 +3056,24 @@ async def run_session(
                         slog.event("swap", result="ok", from_account=old_account,
                                    reason=_session_log.sample(health.get("reason") or "unhealthy"))
                         return True
+                    def _cutover_egress(new_lease: dict) -> None:
+                        if egress_proxy is None:
+                            return
+                        if _egress_proxy.is_valid_egress_payload(new_lease.get("egress")):
+                            egress_proxy.update_egress(new_lease["egress"], close_tunnels=True)
+                        else:
+                            # Hot-swap proxied -> unbound: sever existing
+                            # keep-alive tunnels on Account A's ISP proxy
+                            # and switch local proxy to passthrough.
+                            egress_proxy.set_passthrough(True, close_tunnels=True)
+
                     try:
                         new = await swap_credentials(
                             pool, current, session_dir, provider,
                             account=chosen_account,
                             required_model=model or required_model,
+                            on_before_write=_cutover_egress,
                         )
-                        if egress_proxy is not None:
-                            if _egress_proxy.is_valid_egress_payload(new.get("egress")):
-                                egress_proxy.update_egress(new["egress"], close_tunnels=True)
-                            else:
-                                # Hot-swap proxied -> unbound: sever existing
-                                # keep-alive tunnels on Account A's ISP proxy
-                                # and switch local proxy to passthrough.
-                                egress_proxy.set_passthrough(True, close_tunnels=True)
                         refresh_wake.set()
                         if verbose:
                             log.info(
@@ -3075,7 +3110,25 @@ async def run_session(
                     if "egress" in health:
                         if health["egress"] is None:
                             if egress_proxy is not None:
-                                egress_proxy.set_passthrough(True)
+                                egress_proxy.set_passthrough(True, close_tunnels=True)
+                        elif egress_proxy is None and isinstance(health["egress"], dict) and health["egress"].get("required"):
+                            # Account started unbound and gained a required static
+                            # egress proxy mid-session; route through `on_swap_needed`
+                            # so `swap_lock`, `--no-swap`, and cold-swap mode are
+                            # respected. Only return early when a swap actually
+                            # succeeded/restarted so token-staleness checks keep running.
+                            lid_now = current["lease"].get("lease_id")
+                            if lid_now not in swap_disabled_notified:
+                                slog.event("egress_bound_mid_session")
+                                log.warning(
+                                    "account %s gained a required egress proxy mid-session; requesting swap",
+                                    current["lease"].get("account"),
+                                )
+                                swapped = await on_swap_needed({"reason": "egress proxy bound mid-session"})
+                                if swapped:
+                                    return
+                                if lid_now is not None:
+                                    swap_disabled_notified.add(lid_now)
                         else:
                             _on_egress_update(health["egress"])
                     if token_is_stale(current["lease"], health):

@@ -77,6 +77,12 @@ DEFAULT_EGRESS_DOMAINS: tuple[str, ...] = (
     "statsigapi.net",
     "statsig.com",
 )
+DEFAULT_CODEX_EGRESS_DOMAINS: tuple[str, ...] = (
+    "chatgpt.com",
+    "openai.com",
+    "oaiusercontent.com",
+    "oaistatic.com",
+)
 DEFAULT_NO_PROXY_ENTRIES: tuple[str, ...] = (
     "localhost",
     "127.0.0.1",
@@ -100,8 +106,12 @@ _TOML_TABLE_RE = re.compile(
 )
 _TOML_FEATURES_INLINE_RE = re.compile(r"^(\s*features\s*=\s*\{)(.*?)(\}\s*(?:#.*)?)$")
 _TOML_PROFILE_FEATURES_RE = re.compile(
-    r'^(?:profiles\.(?:"[^"]+"|\'[^\']+\'|[^.\s]+)\.features)$'
+    r'^(?:profiles\s*\.\s*(?:"[^"]+"|\'[^\']+\'|[^.\s]+)\s*\.\s*features)$'
 )
+_TOML_PROFILE_RE = re.compile(
+    r'^(?:profiles\s*\.\s*(?:"[^"]+"|\'[^\']+\'|[^.\s]+))$'
+)
+_TOML_QUOTED_FEATURES_RE = re.compile(r'^(?:"features"|\'features\')$')
 _CODEX_EGRESS_MINIMAL_CONFIG = (
     CODEX_EGRESS_CONFIG_MARKER
     + "\n[features]\n"
@@ -110,18 +120,77 @@ _CODEX_EGRESS_MINIMAL_CONFIG = (
 )
 
 
+def _split_toml_inline_entries(body: str) -> list[str]:
+    """Split a TOML inline table body on top-level commas (respecting quotes/braces)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    depth = 0
+    for ch in body:
+        if in_quote:
+            buf.append(ch)
+            if in_quote == '"' and not escaped and ch == "\\":
+                escaped = True
+                continue
+            if ch == in_quote and not escaped:
+                in_quote = None
+            escaped = False
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            buf.append(ch)
+        elif ch in ("{", "["):
+            depth += 1
+            buf.append(ch)
+        elif ch in ("}", "]"):
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _strip_codex_feature_key_re(key: str) -> str:
+    return r'^(?:"' + re.escape(key) + r'"|\'' + re.escape(key) + r'\'|' + re.escape(key) + r')\s*='
+
+
 def _codex_egress_config_valid(toml_text: str) -> bool:
-    """Validate patched TOML when `tomllib` is available (Python 3.11+).
+    """Validate patched TOML when `tomllib`/`tomli` is available.
 
     Ensures the document parses cleanly and enforces both egress flags as
     `False` in `[features]` (and not overridden to `True` in any profile).
+    On Python < 3.11 without `tomli`, conservatively rejects documents that
+    contain multiline strings or raw occurrences of risky feature keys set to
+    `true` so unparseable TOML fails closed to `_CODEX_EGRESS_MINIMAL_CONFIG`.
     """
+    toml_mod = None
     try:
-        import tomllib  # type: ignore[import-not-found]
+        import tomllib as toml_mod  # type: ignore[import-not-found,no-redef]
     except ImportError:
-        return True
+        try:
+            import tomli as toml_mod  # type: ignore[import-not-found,no-redef]
+        except ImportError:
+            toml_mod = None
+    if toml_mod is None:
+        if '"""' in toml_text or "'''" in toml_text:
+            return False
+        if re.search(r'(?:system_proxy_fallback|respect_system_proxy)\s*=\s*true', toml_text, re.IGNORECASE):
+            return False
+        return (
+            "system_proxy_fallback = false" in toml_text
+            and "respect_system_proxy = false" in toml_text
+        )
     try:
-        data = tomllib.loads(toml_text)
+        data = toml_mod.loads(toml_text)
     except Exception:  # noqa: BLE001
         return False
     feats = data.get("features")
@@ -146,31 +215,47 @@ def _codex_egress_config_valid(toml_text: str) -> bool:
 def patch_codex_egress_config_toml(raw: str) -> str:
     """Return a TOML config string enforcing `system_proxy_fallback = false`
     and `respect_system_proxy = false` in `[features]` (and any
-    `[profiles.<p>.features]` table).
+    `[profiles.<p>]` / `[profiles.<p>.features]` table).
 
     Required for Codex's interactive TUI managed `app-server` daemon, which
     reads `$CODEX_HOME/config.toml` and does not inherit `-c` CLI flags.
     Preserves all other user settings cleanly without mutating the source file.
-    Validates with `tomllib` (Python 3.11+) and falls back to a minimal
-    fail-closed config if the patched document is invalid or misses either flag.
+    Validates with `tomllib`/`tomli` and falls back to a minimal fail-closed
+    config if the patched document is invalid or misses either flag.
     """
     lines = raw.splitlines()
     out: list[str] = []
     current_table: str | None = None
     in_features_table = False
+    in_profile_table = False
     in_profile_features_table = False
     injected_in_features = False
     handled_inline_features = False
     has_top_level_dotted_features = False
     first_table_out_idx: int | None = None
+    multiline_delim: str | None = None
 
     def _emit_overrides() -> None:
         out.append("system_proxy_fallback = false")
         out.append("respect_system_proxy = false")
 
     for line in lines:
+        if multiline_delim is not None:
+            out.append(line)
+            if line.count(multiline_delim) % 2 == 1:
+                multiline_delim = None
+            continue
         if line.strip() == CODEX_EGRESS_CONFIG_MARKER:
             continue
+        # Detect entering a multiline string literal before inspecting table headers.
+        for delim in ('"""', "'''"):
+            if delim in line and line.count(delim) % 2 == 1:
+                multiline_delim = delim
+                break
+        if multiline_delim is not None:
+            out.append(line)
+            continue
+
         m_tbl = _TOML_TABLE_RE.match(line)
         if m_tbl is not None:
             if in_features_table and not injected_in_features:
@@ -183,45 +268,58 @@ def patch_codex_egress_config_toml(raw: str) -> str:
             is_array_table = m_tbl.group(1) is not None
             tbl_name = (m_tbl.group(1) if is_array_table else m_tbl.group(2)).strip()
             current_table = tbl_name
-            in_features_table = (not is_array_table) and (tbl_name == "features")
+            in_features_table = (not is_array_table) and (
+                tbl_name == "features" or bool(_TOML_QUOTED_FEATURES_RE.match(tbl_name))
+            )
             in_profile_features_table = (not is_array_table) and bool(
                 _TOML_PROFILE_FEATURES_RE.match(tbl_name)
+            )
+            in_profile_table = (
+                (not is_array_table)
+                and (not in_profile_features_table)
+                and bool(_TOML_PROFILE_RE.match(tbl_name))
             )
             out.append(line)
             continue
 
-        if current_table is None:
+        if current_table is None or in_profile_table:
             stripped = line.lstrip()
-            # Strip top-level dotted overrides like `features.system_proxy_fallback = true`.
+            # Strip dotted overrides like `features.system_proxy_fallback = true`
+            # (both at top-level and inside `[profiles.<name>]`).
             if any(
-                re.match(r"^features\." + re.escape(k) + r"\s*=", stripped)
+                re.match(
+                    r'^(?:features|"features"|\'features\')\s*\.\s*'
+                    + r'(?:"' + re.escape(k) + r'"|\'' + re.escape(k) + r'\'|' + re.escape(k) + r')\s*=',
+                    stripped,
+                )
                 for k in _CODEX_EGRESS_FEATURE_KEYS
             ):
                 continue
-            if re.match(r"^features\.[^=#\n]+=", stripped):
+            if current_table is None and re.match(r'^(?:features|"features"|\'features\')\s*\.[^=#\n]+=', stripped):
                 has_top_level_dotted_features = True
-            # Handle top-level inline table: `features = { ... }`.
+            # Handle inline table: `features = { ... }` (top-level or inside `[profiles.<name>]`).
             m_inline = _TOML_FEATURES_INLINE_RE.match(line)
             if m_inline is not None:
                 prefix, body, suffix = m_inline.groups()
-                parts = [p.strip() for p in body.split(",") if p.strip()]
+                parts = _split_toml_inline_entries(body)
                 kept = [
                     p for p in parts
                     if not any(
-                        re.match(r"^" + re.escape(k) + r"\s*=", p)
+                        re.match(_strip_codex_feature_key_re(k), p)
                         for k in _CODEX_EGRESS_FEATURE_KEYS
                     )
                 ]
-                kept.append("system_proxy_fallback = false")
-                kept.append("respect_system_proxy = false")
+                if current_table is None:
+                    kept.append("system_proxy_fallback = false")
+                    kept.append("respect_system_proxy = false")
+                    handled_inline_features = True
                 out.append(f"{prefix} {', '.join(kept)} {suffix}")
-                handled_inline_features = True
                 continue
 
         if in_features_table or in_profile_features_table:
             stripped = line.lstrip()
             if any(
-                re.match(r"^" + re.escape(k) + r"\s*=", stripped)
+                re.match(_strip_codex_feature_key_re(k), stripped)
                 for k in _CODEX_EGRESS_FEATURE_KEYS
             ):
                 continue
@@ -236,9 +334,6 @@ def patch_codex_egress_config_toml(raw: str) -> str:
 
     if not injected_in_features and not handled_inline_features:
         if has_top_level_dotted_features:
-            # Top-level `features.<key> = ...` already implicitly defines the
-            # `features` table; declaring `[features]` afterwards is a TOML
-            # duplicate-table error, so emit dotted keys at top level instead.
             insert_at = first_table_out_idx if first_table_out_idx is not None else len(out)
             out[insert_at:insert_at] = [
                 "features.system_proxy_fallback = false",
@@ -260,6 +355,295 @@ def patch_codex_egress_config_toml(raw: str) -> str:
     return result
 
 
+_CODEX_CONFLICT_CONFIG_KEYS: tuple[str, ...] = (
+    "features.system_proxy_fallback",
+    "features.respect_system_proxy",
+    "system_proxy_fallback",
+    "respect_system_proxy",
+    "chatgpt_base_url",
+    "openai_base_url",
+)
+
+
+def extract_codex_cd_arg(args: Sequence[str]) -> Path | None:
+    """Return the effective working directory specified by Codex CLI `-C` / `--cd`
+    flags (last flag wins), or None when absent."""
+    arg_list = list(args)
+    found: str | None = None
+    i = 0
+    while i < len(arg_list):
+        a = arg_list[i]
+        if a == "--":
+            break
+        if a in ("-C", "--cd") and i + 1 < len(arg_list):
+            found = arg_list[i + 1]
+            i += 2
+        elif a.startswith("--cd="):
+            found = a.split("=", 1)[1]
+            i += 1
+        elif a.startswith("-C") and len(a) > 2:
+            found = a[2:]
+            i += 1
+        else:
+            i += 1
+    if not found:
+        return None
+    return Path(found).expanduser()
+
+
+def _check_codex_base_url(
+    url_val: Any, *, source: str, key_label: str, domains: Sequence[str],
+) -> str | None:
+    if not isinstance(url_val, str) or not url_val.strip():
+        return None
+    u = url_val.strip()
+    host = (urlsplit(u).hostname or "").lower()
+    if not host or not host_matches_egress_domains(host, domains):
+        return f"{source} sets {key_label} to non-egress host {u!r}"
+    return None
+
+
+def _scan_codex_config_toml(
+    cand: Path,
+    *,
+    domains: Sequence[str],
+    check_proxy_fallback: bool = True,
+    cli_profile: str | None = None,
+    cli_model_provider: str | None = None,
+) -> list[str]:
+    """Scan a Codex `config.toml` (project or user) for egress bypass settings.
+
+    Only flags `model_providers.<name>.base_url` when `<name>` is actually
+    selected (`model_provider`, active profile's `model_provider`, or CLI
+    `-c model_provider=...`) OR explicitly sets `requires_openai_auth = true`,
+    so idle local/third-party providers (e.g. Ollama) never block startup.
+    """
+    try:
+        raw = cand.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    found: list[str] = []
+    parsed: dict[str, Any] | None = None
+    try:
+        import tomllib  # Python 3.11+
+        loaded = tomllib.loads(raw)
+        if isinstance(loaded, dict):
+            parsed = loaded
+    except ImportError:
+        parsed = None
+    except Exception:  # noqa: BLE001
+        parsed = None
+
+    if parsed is not None:
+        if check_proxy_fallback:
+            feats = parsed.get("features")
+            if isinstance(feats, dict) and (
+                feats.get("system_proxy_fallback") is True
+                or feats.get("respect_system_proxy") is True
+            ):
+                found.append(f"{cand} enables system_proxy_fallback/respect_system_proxy")
+        for k in ("chatgpt_base_url", "openai_base_url"):
+            msg = _check_codex_base_url(parsed.get(k), source=str(cand), key_label=k, domains=domains)
+            if msg:
+                found.append(msg)
+
+        profs = parsed.get("profiles")
+        cfg_profile = parsed.get("profile") if isinstance(parsed.get("profile"), str) else None
+        active_profile = cli_profile or cfg_profile
+        selected_providers: set[str] = set()
+        if cli_model_provider:
+            selected_providers.add(cli_model_provider)
+        top_mp = parsed.get("model_provider")
+        if isinstance(top_mp, str) and top_mp.strip():
+            selected_providers.add(top_mp.strip())
+        if active_profile and isinstance(profs, dict):
+            ap_val = profs.get(active_profile)
+            if isinstance(ap_val, dict):
+                ap_mp = ap_val.get("model_provider")
+                if isinstance(ap_mp, str) and ap_mp.strip():
+                    selected_providers.add(ap_mp.strip())
+
+        mp = parsed.get("model_providers")
+        if isinstance(mp, dict):
+            for pname, pval in mp.items():
+                if not isinstance(pval, dict):
+                    continue
+                if pname not in selected_providers and pval.get("requires_openai_auth") is not True:
+                    continue
+                msg = _check_codex_base_url(
+                    pval.get("base_url"),
+                    source=str(cand),
+                    key_label=f"model_providers.{pname}.base_url",
+                    domains=domains,
+                )
+                if msg:
+                    found.append(msg)
+
+        if isinstance(profs, dict):
+            for pname, pval in profs.items():
+                if not isinstance(pval, dict):
+                    continue
+                if check_proxy_fallback:
+                    pfeats = pval.get("features")
+                    if isinstance(pfeats, dict) and (
+                        pfeats.get("system_proxy_fallback") is True
+                        or pfeats.get("respect_system_proxy") is True
+                    ):
+                        found.append(f"{cand} [profiles.{pname}] enables system_proxy_fallback/respect_system_proxy")
+                for k in ("chatgpt_base_url", "openai_base_url"):
+                    msg = _check_codex_base_url(
+                        pval.get(k), source=str(cand), key_label=f"profiles.{pname}.{k}", domains=domains,
+                    )
+                    if msg:
+                        found.append(msg)
+                pmp = pval.get("model_providers")
+                if isinstance(pmp, dict):
+                    prof_sel = set(selected_providers)
+                    p_sel_mp = pval.get("model_provider")
+                    if isinstance(p_sel_mp, str) and p_sel_mp.strip():
+                        prof_sel.add(p_sel_mp.strip())
+                    for mp_name, mp_val in pmp.items():
+                        if not isinstance(mp_val, dict):
+                            continue
+                        if mp_name not in prof_sel and mp_val.get("requires_openai_auth") is not True:
+                            continue
+                        msg = _check_codex_base_url(
+                            mp_val.get("base_url"),
+                            source=str(cand),
+                            key_label=f"profiles.{pname}.model_providers.{mp_name}.base_url",
+                            domains=domains,
+                        )
+                        if msg:
+                            found.append(msg)
+        return found
+
+    # Regex fallback for Python < 3.11 or malformed TOML
+    if check_proxy_fallback and re.search(
+        r'(?:system_proxy_fallback|respect_system_proxy)\s*=\s*true', raw, re.IGNORECASE,
+    ):
+        found.append(f"{cand} enables system_proxy_fallback/respect_system_proxy")
+    for m_url in re.finditer(
+        r'^\s*(?:chatgpt_base_url|openai_base_url)\s*=\s*["\']([^"\']+)["\']',
+        raw,
+        re.MULTILINE | re.IGNORECASE,
+    ):
+        msg = _check_codex_base_url(m_url.group(1), source=str(cand), key_label="base_url", domains=domains)
+        if msg:
+            found.append(msg)
+    return found
+
+
+def check_codex_egress_conflicts(
+    args: Sequence[str],
+    *,
+    domains: Sequence[str] = DEFAULT_CODEX_EGRESS_DOMAINS,
+    cwd: Path | None = None,
+    config_files: Sequence[Path] = (),
+) -> list[str]:
+    """Return human-readable conflict descriptions when CLI `-c`/`--config`
+    overrides, project-level `.codex/config.toml`, or user `config.toml` would
+    bypass Codex static egress proxy isolation."""
+    conflicts: list[str] = []
+    cli_profile: str | None = None
+    cli_model_provider: str | None = None
+    i = 0
+    arg_list = list(args)
+    while i < len(arg_list):
+        a = arg_list[i]
+        val: str | None = None
+        if a in ("-p", "--profile") and i + 1 < len(arg_list):
+            cli_profile = arg_list[i + 1].strip() or None
+            i += 2
+            continue
+        elif a.startswith("--profile="):
+            cli_profile = a.split("=", 1)[1].strip() or None
+            i += 1
+            continue
+        elif a in ("-c", "--config") and i + 1 < len(arg_list):
+            val = arg_list[i + 1]
+            i += 2
+        elif a.startswith("--config="):
+            val = a.split("=", 1)[1]
+            i += 1
+        elif a.startswith("-c") and len(a) > 2:
+            val = a[2:]
+            i += 1
+        else:
+            i += 1
+            continue
+        if not val or "=" not in val:
+            continue
+        raw_k, raw_v = val.split("=", 1)
+        key = raw_k.strip().strip('"').strip("'").lower()
+        vclean = raw_v.strip().strip('"').strip("'")
+        if key == "profile" and vclean:
+            cli_profile = vclean
+        elif key == "model_provider" and vclean:
+            cli_model_provider = vclean
+        if key in ("features.system_proxy_fallback", "features.respect_system_proxy") or key.endswith(
+            (".features.system_proxy_fallback", ".features.respect_system_proxy")
+        ):
+            if vclean.lower() != "false":
+                conflicts.append(f"CLI override `{raw_k.strip()}={raw_v.strip()}` would re-enable system proxy fallback")
+        elif (
+            key in ("chatgpt_base_url", "openai_base_url")
+            or key.endswith((".chatgpt_base_url", ".openai_base_url"))
+            or (key.startswith("model_providers.") and key.endswith(".base_url"))
+            or (".model_providers." in key and key.endswith(".base_url"))
+        ):
+            parsed = urlsplit(vclean)
+            host = (parsed.hostname or "").lower()
+            if not host or not host_matches_egress_domains(host, domains):
+                conflicts.append(f"CLI override `{raw_k.strip()}={raw_v.strip()}` points outside egress allowlist")
+
+    seen_files: set[Path] = set()
+    # User/session config files: `write_codex_egress_config` patches out
+    # `system_proxy_fallback` / `respect_system_proxy`, so only non-egress
+    # base_url overrides remain bypass conflicts there.
+    for cfg_path in config_files:
+        if cfg_path.is_file():
+            try:
+                rp = cfg_path.resolve()
+            except OSError:
+                rp = cfg_path
+            if rp not in seen_files:
+                seen_files.add(rp)
+                conflicts.extend(_scan_codex_config_toml(
+                    cfg_path,
+                    domains=domains,
+                    check_proxy_fallback=False,
+                    cli_profile=cli_profile,
+                    cli_model_provider=cli_model_provider,
+                ))
+
+    effective_cwd = extract_codex_cd_arg(args) or cwd
+    if effective_cwd is not None:
+        # Walk up to repo root looking for project-level `.codex/config.toml`
+        try:
+            cur = effective_cwd.resolve()
+        except OSError:
+            cur = effective_cwd
+        for parent in (cur, *cur.parents):
+            cand = parent / ".codex" / "config.toml"
+            if cand.is_file():
+                try:
+                    rp = cand.resolve()
+                except OSError:
+                    rp = cand
+                if rp not in seen_files:
+                    seen_files.add(rp)
+                    conflicts.extend(_scan_codex_config_toml(
+                        cand,
+                        domains=domains,
+                        check_proxy_fallback=True,
+                        cli_profile=cli_profile,
+                        cli_model_provider=cli_model_provider,
+                    ))
+            if (parent / ".git").exists():
+                break
+    return conflicts
+
+
 def write_codex_egress_config(
     codex_home: Path,
     source_config: Path | None = None,
@@ -269,7 +653,7 @@ def write_codex_egress_config(
 
     Never writes through a symlink: if `codex_home/config.toml` is a symlink
     to the user's persistent config, reads the existing text, unlinks the
-    symlink, and atomically writes a private regular file in `codex_home`.
+    symlink, and atomically writes a private `0o600` regular file in `codex_home`.
     """
     dst = codex_home / "config.toml"
     raw = ""
@@ -282,9 +666,16 @@ def write_codex_egress_config(
     patched = patch_codex_egress_config_toml(raw)
     if dst.is_symlink():
         dst.unlink()
-    tmp = dst.with_name(f".config.toml.sp-tmp-{os.getpid()}")
-    tmp.write_text(patched, encoding="utf-8")
-    os.replace(tmp, dst)
+    tmp = dst.with_name(f".config.toml.sp-tmp-{os.getpid()}-{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(patched)
+        os.replace(tmp, dst)
+    except BaseException:
+        with suppress(OSError):
+            tmp.unlink()
+        raise
     return dst
 
 
@@ -655,30 +1046,48 @@ def strip_egress_from_no_proxy(
     existing: str | None,
     domains: Sequence[str],
 ) -> str:
-    """Remove `*`, catch-all CIDRs (`0.0.0.0/0`, `::/0`), and any `NO_PROXY`
-    entry that would let the child bypass the local egress proxy for allowlisted
-    Anthropic domains."""
+    """Remove `*`, catch-all / public-overlapping CIDRs (`0.0.0.0/0`,
+    `0.0.0.0/1`, `128.0.0.0/1`, `::/0`, `::/1`), scheme-prefixed hosts, and any
+    `NO_PROXY` entry that would let the child bypass the local egress proxy for
+    allowlisted domains."""
     kept: list[str] = []
     for raw in (existing or "").split(","):
         t = raw.strip()
         if not t or t == "*":
             continue
         cleaned = t.lower()
-        # Drop catch-all CIDRs (e.g. 0.0.0.0/0, ::/0) that bypass all proxying.
+        # Strip optional URL scheme prefix (e.g. `http://api.anthropic.com`).
+        if "://" in cleaned:
+            cleaned = cleaned.split("://", 1)[1].split("/", 1)[0]
+        # Drop CIDRs that overlap public/global IP space (including catch-all
+        # `0.0.0.0/0`, `::/0`, and split-default VPN CIDRs `0.0.0.0/1`, `128.0.0.0/1`).
         if "/" in cleaned:
             try:
                 net = ipaddress.ip_network(cleaned, strict=False)
-                if net.prefixlen == 0:
+                if (
+                    net.prefixlen == 0
+                    or (not net.is_private and not net.is_loopback and not net.is_link_local)
+                ):
                     continue
+                # Valid private/loopback/link-local CIDR (including IPv6 like fc00::/7)
+                # — preserve verbatim without mangling colons.
+                kept.append(t)
+                continue
             except ValueError:
                 pass
-        if ":" in cleaned and not cleaned.startswith("["):
+        # Strip `:port` only for bracketed IPv6 (`[::1]:8080`) or host:port
+        # (single colon); never mangle bare IPv6 literals.
+        if cleaned.startswith("["):
+            end_b = cleaned.find("]")
+            if end_b != -1:
+                cleaned = cleaned[1:end_b]
+        elif cleaned.count(":") == 1:
             cleaned = cleaned.split(":", 1)[0]
         cleaned = cleaned.strip("[]").lstrip("*").lstrip(".").rstrip(".")
         if not cleaned:
             continue
         if host_matches_egress_domains(cleaned, domains) or any(
-            host_in_no_proxy(d, t) for d in domains
+            host_in_no_proxy(d, cleaned) or host_in_no_proxy(d, t) for d in domains
         ):
             continue
         kept.append(t)
@@ -1199,6 +1608,23 @@ class LocalEgressProxy:
                 cancelled += 1
         return cancelled
 
+    @staticmethod
+    def _token_identity(tok: str) -> tuple[Any, Any] | None:
+        """Extract unverified `(aid, lid)` claims from an egress token body so
+        `update_egress` detects account/lease swaps even on the same gateway URL."""
+        if not tok or "." not in tok:
+            return None
+        body = tok.split(".", 1)[0]
+        pad = "=" * (-len(body) % 4)
+        try:
+            raw = base64.urlsafe_b64decode((body + pad).encode("ascii"))
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(obj, dict):
+            return None
+        return (obj.get("aid"), obj.get("lid"))
+
     def update_egress(
         self,
         egress: Mapping[str, Any] | None,
@@ -1213,7 +1639,9 @@ class LocalEgressProxy:
         assert egress is not None
         was_passthrough = self._passthrough
         prev_gw = self._gateway_url
+        prev_ident = self._token_identity(self._token)
         gw, tok, domains, tz, region = _parse_egress_config(egress)
+        new_ident = self._token_identity(tok)
         self._gateway_url = gw
         self._token = tok
         self._domains = domains
@@ -1223,10 +1651,16 @@ class LocalEgressProxy:
         if region:
             self._region = region
         # Always sever existing allowlisted-domain tunnels when transitioning
-        # from direct passthrough -> proxied OR switching gateway origins
-        # (even if the caller omitted `close_tunnels=True`), while preserving
-        # open streams on routine same-account token renewals.
-        if close_tunnels or was_passthrough or (prev_gw and prev_gw != gw):
+        # from direct passthrough -> proxied, switching gateway origins, OR
+        # changing `(account_id, lease_id)` (e.g. standalone sidecar SIGHUP
+        # reload across an account swap sharing the same gateway URL), while
+        # preserving open streams on routine same-lease token renewals.
+        identity_changed = (
+            prev_ident is not None
+            and new_ident is not None
+            and prev_ident != new_ident
+        )
+        if close_tunnels or was_passthrough or (prev_gw and prev_gw != gw) or identity_changed:
             self.reset_egress_tunnels()
 
     def set_passthrough(self, enabled: bool, *, close_tunnels: bool = False) -> None:
@@ -1836,7 +2270,7 @@ async def run_sidecar(
                 return
             last_raw = raw_bytes
             if new_mode == "passthrough":
-                proxy.set_passthrough(True)
+                proxy.set_passthrough(True, close_tunnels=True)
                 log.info("egress sidecar switched to passthrough mode")
             else:
                 proxy.update_egress(new_payload)

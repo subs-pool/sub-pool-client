@@ -1461,6 +1461,7 @@ def _rewrite_value_session_id(
         return [_rewrite_value_session_id(x, old_sid, new_sid, uuid_map=uuid_map, tool_id_map=tool_id_map) for x in val]
     if isinstance(val, dict):
         out: dict[str, Any] = {}
+        is_progress_root = is_root and val.get("type") == "progress"
         for k, v in val.items():
             if is_root and k in _STRIP_ENVELOPE_KEYS:
                 continue
@@ -1468,9 +1469,24 @@ def _rewrite_value_session_id(
                 out[k] = new_sid
             elif uuid_map is not None and k in _UUID_REMAP_KEYS and isinstance(v, str) and v:
                 out[k] = _map_id(uuid_map, v)
+            elif tool_id_map is not None and k in ("toolUseID", "parentToolUseID", "sourceToolUseID") and isinstance(v, str) and v:
+                out[k] = _map_id(tool_id_map, v, prefix="toolu_01")
+            elif is_progress_root and k == "data" and isinstance(v, dict):
+                # Strip envelope requestId/messageId inside Claude progress
+                # records without stripping `request_id` from tool_use inputs.
+                data_out: dict[str, Any] = {}
+                for dk, dv in v.items():
+                    if dk in _STRIP_ENVELOPE_KEYS:
+                        continue
+                    data_out[dk] = _rewrite_value_session_id(
+                        dv, old_sid, new_sid, uuid_map=uuid_map, tool_id_map=tool_id_map,
+                    )
+                out[k] = data_out
             elif k == "message" and isinstance(v, dict):
                 msg_out: dict[str, Any] = {}
                 for mk, mv in v.items():
+                    if mk in _STRIP_ENVELOPE_KEYS:
+                        continue
                     if mk == "id" and isinstance(mv, str) and mv.startswith("msg_"):
                         continue
                     if mk == "content" and isinstance(mv, list) and tool_id_map is not None:
@@ -1518,24 +1534,53 @@ def _has_content_block(rec: dict[str, Any], btype: str) -> bool:
     )
 
 
+def _tool_use_ids(rec: dict[str, Any]) -> list[str]:
+    content = (rec.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return []
+    return [
+        b["id"] for b in content
+        if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("id"), str) and b["id"]
+    ]
+
+
+def _tool_result_ids(rec: dict[str, Any]) -> set[str]:
+    content = (rec.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return set()
+    return {
+        b["tool_use_id"] for b in content
+        if isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str) and b["tool_use_id"]
+    }
+
+
+def _reparent_after_delete(
+    entries: list[tuple[dict[str, Any] | None, str, str | None, bool]],
+    deleted_uuid: str | None,
+    new_parent: str | None,
+) -> None:
+    if not deleted_uuid:
+        return
+    for obj, _, _, _ in entries:
+        if obj is None:
+            continue
+        for pkey in ("parentUuid", "logicalParentUuid"):
+            if obj.get(pkey) == deleted_uuid:
+                obj[pkey] = new_parent
+
+
 def _close_open_tool_loop(
     entries: list[tuple[dict[str, Any] | None, str, str | None, bool]],
+    *,
+    insert_closing_assistant: bool = True,
 ) -> None:
-    """End a cloned transcript whose thinking was stripped on a completed turn
-    (in place), so account B can resume it.
-
-    With thinking on, the Messages API requires the assistant messages of a
-    tool loop still in progress to carry their thinking blocks; account A's
-    can't be replayed under account B. A loop that ended in a `tool_result` is
-    closed with a short assistant text record after it, which makes it an
-    earlier turn whose thinking may be omitted, and keeps all of it. A
-    trailing `tool_use` that never got its `tool_result` (the child died
-    mid-call) is the one step dropped: a closing record can't follow it, and
-    the model redoes the call if still needed. A transcript already ending on
-    assistant text, or on a user prompt, is left as is.
-    """
-    def last_main_index() -> int | None:
-        for i in range(len(entries) - 1, -1, -1):
+    """Repair trailing unanswered `tool_use` blocks (including partial parallel
+    `tool_result` turns) and, when `insert_closing_assistant=True` (thinking was
+    stripped), close a completed trailing `tool_result` turn with a short
+    assistant text record so Account B can resume cleanly."""
+    def last_main_index(before: int | None = None) -> int | None:
+        start = len(entries) - 1 if before is None else before - 1
+        for i in range(start, -1, -1):
             if _is_main_conversation_record(entries[i][0]):
                 return i
         return None
@@ -1547,9 +1592,49 @@ def _close_open_tool_loop(
         rec = entries[i][0]
         assert rec is not None
         if rec.get("type") == "assistant" and _has_content_block(rec, "tool_use"):
+            del_uid = rec.get("uuid") if isinstance(rec.get("uuid"), str) else None
+            del_parent = rec.get("parentUuid") if isinstance(rec.get("parentUuid"), str) else None
             del entries[i]
+            _reparent_after_delete(entries, del_uid, del_parent)
             continue
+        # Check for partial parallel tool_results (Claude Code emits each
+        # tool_result as its own user record, so walk back across ALL
+        # consecutive trailing user tool_result records, union their IDs, and
+        # compare against the preceding assistant tool_use run).
+        if rec.get("type") == "user" and _has_content_block(rec, "tool_result"):
+            result_indices: list[int] = [i]
+            answered: set[str] = set(_tool_result_ids(rec))
+            j = last_main_index(i)
+            while j is not None:
+                prev = entries[j][0]
+                if prev is not None and prev.get("type") == "user" and _has_content_block(prev, "tool_result"):
+                    result_indices.append(j)
+                    answered.update(_tool_result_ids(prev))
+                    j = last_main_index(j)
+                else:
+                    break
+            # Collect consecutive preceding assistant tool_use records in this turn.
+            expected: list[str] = []
+            while j is not None:
+                prev = entries[j][0]
+                if prev is not None and prev.get("type") == "assistant" and _has_content_block(prev, "tool_use"):
+                    expected.extend(_tool_use_ids(prev))
+                    j = last_main_index(j)
+                else:
+                    break
+            if expected and not set(expected).issubset(answered):
+                # Delete trailing partial tool_result records from back to front;
+                # next loop iteration drops the now-unanswered assistant tool_use(s).
+                for idx_del in result_indices:
+                    del_rec = entries[idx_del][0]
+                    del_uid = del_rec.get("uuid") if isinstance(del_rec, dict) and isinstance(del_rec.get("uuid"), str) else None
+                    del_parent = del_rec.get("parentUuid") if isinstance(del_rec, dict) and isinstance(del_rec.get("parentUuid"), str) else None
+                    del entries[idx_del]
+                    _reparent_after_delete(entries, del_uid, del_parent)
+                continue
         break
+    if not insert_closing_assistant:
+        return
     if not (rec.get("type") == "user" and _has_content_block(rec, "tool_result")):
         return
     model = None
@@ -1673,13 +1758,20 @@ def _rewrite_jsonl_session_id(
             else:
                 entries.append((None, stripped, None, False))
 
-    if any_thinking_stripped:
-        _close_open_tool_loop(entries)
+    # Always drop trailing unanswered `tool_use` / partial parallel `tool_result`
+    # records so Account B never 400s on resume; gate only the synthetic closing
+    # assistant text insertion on `any_thinking_stripped`.
+    _close_open_tool_loop(entries, insert_closing_assistant=any_thinking_stripped)
 
-    lines_out = [
-        (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) if obj is not None else raw_s)
-        for obj, raw_s, _, _ in entries
-    ]
+    # Also rewrite any embedded old `toolu_*` strings (e.g. `<persisted-output>`
+    # paths inside tool_result strings) in a single O(line) regex pass.
+    toolu_re = re.compile(r"toolu_[A-Za-z0-9_-]+") if tool_id_map else None
+    lines_out: list[str] = []
+    for obj, raw_s, _, _ in entries:
+        line_str = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) if obj is not None else raw_s
+        if toolu_re is not None and tool_id_map:
+            line_str = toolu_re.sub(lambda m: tool_id_map.get(m.group(0), m.group(0)), line_str)
+        lines_out.append(line_str)
     fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.")
     tmp = Path(tmp_name)
     try:
@@ -1759,6 +1851,8 @@ def clone_claude_session_with_new_id(
     if src_comp.is_dir():
         dst_comp = proj_sub / new_sid
         shutil.copytree(src_comp, dst_comp, dirs_exist_ok=True)
+        # Rewrite subagent transcripts FIRST so any subagent-only tool_use IDs
+        # are added to `shared_tool_id_map` before renaming `tool-results/`.
         subagents_dir = dst_comp / "subagents"
         if subagents_dir.is_dir():
             for sa in subagents_dir.glob("*.jsonl"):
@@ -1776,6 +1870,21 @@ def clone_claude_session_with_new_id(
                         sa_meta.write_text(raw_meta.replace(old_session_id, new_sid), encoding="utf-8")
                 except OSError:
                     pass
+        tr_dir = dst_comp / "tool-results"
+        if tr_dir.is_dir() and shared_tool_id_map:
+            tr_re = re.compile(r"toolu_[A-Za-z0-9_-]+")
+            for tr_file in list(tr_dir.iterdir()):
+                if not tr_file.is_file():
+                    continue
+                new_name = tr_re.sub(
+                    lambda m: shared_tool_id_map.get(m.group(0), m.group(0)),
+                    tr_file.name,
+                )
+                if new_name != tr_file.name:
+                    try:
+                        tr_file.rename(tr_dir / new_name)
+                    except OSError:
+                        pass
 
     # Clone companion `todos/<old_session_id>*.json` files if present, replacing
     # all occurrences of `old_session_id` in both filenames and JSON contents.

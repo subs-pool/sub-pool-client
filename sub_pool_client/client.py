@@ -184,6 +184,10 @@ class PooledClient(ClaudeSDKClient):
         self._is_first_holder = False      # we were the one who leased
         self._is_poll_leader = False       # we run the token poll task
         self._lease_id: str | None = None
+        # Lease ID currently backing the running Claude CLI subprocess; stays
+        # pinned to Account A while `_pending_cold_restart` is True even after
+        # the heartbeat advances `self._lease_id` to the leader's new Account B.
+        self._running_lease_id: str | None = None
         self._lease_account: str | None = None
         self._lease_account_id: int | None = None
         self._lease_request_id: str | None = None
@@ -232,6 +236,7 @@ class PooledClient(ClaudeSDKClient):
         self._carried_usage = None
         self._egress_info = None
         self._config_dir = None
+        self._running_lease_id = None
         self._last_session_id = getattr(self._base_options, "resume", None)
         key = dir_key(
             pool_url=self._pool_url,
@@ -296,6 +301,7 @@ class PooledClient(ClaudeSDKClient):
             ClaudeSDKClient.__init__(self, options=opts)
             self._sdk_inited = True
             await ClaudeSDKClient.__aenter__(self)
+            self._running_lease_id = self._lease_id
         except BaseException:
             # __aexit__ never runs for a failed __aenter__, so hand the lease
             # back here. No error is reported: a local failure isn't the
@@ -475,9 +481,39 @@ class PooledClient(ClaudeSDKClient):
                 ):
                     err_text = str(getattr(message, "result", "") or "")[:500]
                     code = "401" if ("401" in err_text or "auth" in err_text.lower()) else "RateLimit"
-                    with contextlib.suppress(Exception):
-                        await self.report_error(code, err_text)
-                    swapped = await self._cold_swap_account(reason=err_text or code, lease_gone=False)
+                    # If the poll leader already rotated shared meta to a new
+                    # lease while our subprocess was still running the old one,
+                    # do NOT report Account A's error against healthy Account B
+                    # or trigger a cascading swap — just adopt the leader's lease.
+                    meta_lease = None
+                    if self._dir is not None:
+                        with contextlib.suppress(Exception):
+                            async with locked_meta(self._dir) as _m:
+                                meta_lease = _m.lease_id
+                    running_lid = self._running_lease_id or self._lease_id
+                    stale_follower = (
+                        self._pending_cold_restart
+                        or (meta_lease is not None and running_lid is not None and meta_lease != running_lid)
+                    )
+                    if stale_follower:
+                        async with self._swap_lock:
+                            if self._dir is not None:
+                                with contextlib.suppress(Exception):
+                                    async with locked_meta(self._dir) as _m:
+                                        if _m.lease_id is not None:
+                                            self._lease_id = _m.lease_id
+                                            self._lease_account = _m.account
+                                            self._lease_account_id = _m.account_id
+                                            self._token_expires_at = _m.token_expires_at
+                                            if isinstance(_m.egress, dict) or _m.egress is None:
+                                                self._egress_info = _m.egress
+                            await self._restart_sdk_client()
+                            self._pending_cold_restart = False
+                            swapped = True
+                    else:
+                        with contextlib.suppress(Exception):
+                            await self.report_error(code, err_text)
+                        swapped = await self._cold_swap_account(reason=err_text or code, lease_gone=False)
                     if swapped:
                         aclose = getattr(ait, "aclose", None)
                         if aclose is not None:
@@ -691,6 +727,7 @@ class PooledClient(ClaudeSDKClient):
                             self._follow_lease_in_place(
                                 lease_changed=lease_changed, token_updated=bool(token_updated),
                             )
+                            self._running_lease_id = self._lease_id
                         # Else the running CLI is still the previous account's
                         # until its restart, which lays out the new lease's dir
                         # and egress: its remaining requests must neither leave
@@ -943,7 +980,12 @@ class PooledClient(ClaudeSDKClient):
                 await self._update_egress_info(health["egress"])
             elif health["egress"] is None and self._egress_proxy is not None:
                 self._egress_info = None
-                self._egress_proxy.set_passthrough(True)
+                self._egress_proxy.set_passthrough(True, close_tunnels=True)
+                if self._dir is not None:
+                    with contextlib.suppress(Exception):
+                        async with locked_meta(self._dir) as meta:
+                            if meta.lease_id == self._lease_id:
+                                meta.egress = None
         ours = {"lease_id": self._lease_id,
                 "token_expires_at": self._token_expires_at}
         if not token_is_stale(ours, health):
@@ -1261,6 +1303,7 @@ class PooledClient(ClaudeSDKClient):
         ClaudeSDKClient.__init__(self, options=opts)
         self._sdk_inited = True
         await ClaudeSDKClient.__aenter__(self)
+        self._running_lease_id = self._lease_id
 
     async def _cold_swap_account(self, *, reason: str, lease_gone: bool = False) -> bool:
         """Swap onto a replacement account by cleanly restarting the Claude
@@ -1537,16 +1580,18 @@ class PooledClient(ClaudeSDKClient):
 
     async def _current_lease_id(self) -> str | None:
         """The lease id to act on right now. Prefers the shared meta over our
-        cached `self._lease_id`: a leader's health swap may have rotated the
-        lease past a non-leader holder's cache, and acting on the released old
-        lease would 410 (report_error) or misroute — so callers that reach the
-        pool by lease id resolve through here."""
+        cached `self._lease_id` so non-leader holders track leader swaps — EXCEPT
+        while `_pending_cold_restart` is set, when our running subprocess is
+        still bound to `self._lease_id` (Account A) and must not attribute its
+        errors to the leader's replacement lease (Account B)."""
+        if self._pending_cold_restart:
+            return self._running_lease_id or self._lease_id
         if self._dir is not None:
             with contextlib.suppress(Exception):
                 async with locked_meta(self._dir) as meta:
                     if meta.lease_id is not None:
                         return meta.lease_id
-        return self._lease_id
+        return self._running_lease_id or self._lease_id
 
     # ============================================================ introspection
     @property

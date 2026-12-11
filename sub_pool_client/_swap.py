@@ -29,7 +29,7 @@ from contextlib import suppress
 import logging
 from pathlib import Path
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import httpx
 
@@ -48,6 +48,7 @@ async def swap_credentials(
     pool: "PoolHTTP", current: dict, session_dir: Path,
     provider: "CliProvider",
     *, account: str | None = None, required_model: str | None = None,
+    on_before_write: Callable[[dict], None] | None = None,
 ) -> dict:
     """Replace the lease backing `session_dir` with a fresh one.
 
@@ -90,7 +91,10 @@ async def swap_credentials(
     except httpx.HTTPError as e:
         raise NoSwapAvailable(f"pool unreachable: {e}") from e
 
-    return await apply_swap_lease(pool, current, new_lease, session_dir, provider)
+    return await apply_swap_lease(
+        pool, current, new_lease, session_dir, provider,
+        on_before_write=on_before_write,
+    )
 
 
 async def apply_swap_lease(
@@ -99,6 +103,8 @@ async def apply_swap_lease(
     new_lease: dict,
     session_dir: Path,
     provider: "CliProvider",
+    *,
+    on_before_write: Callable[[dict], None] | None = None,
 ) -> dict:
     """Apply an already-acquired replacement lease to `session_dir` and `current`.
 
@@ -114,9 +120,12 @@ async def apply_swap_lease(
         # real swap; treat as nothing-to-do so we don't churn.
         raise NoSwapAvailable("strategy returned the same lease_id")
 
-    # === Sync block — no await between disk write and current update.
-    # Write disk first so a `write_credentials` exception leaves the
-    # caller's view (`current`) consistent with what's actually on disk.
+    # === Sync block — no await between egress cutover, disk write, and current update.
+    # Run `on_before_write` (e.g. severing Account A's keep-alive egress tunnels
+    # and switching the local sidecar to Account B's token) BEFORE writing Account
+    # B's credentials to disk and BEFORE awaiting `pool.release`, so the running
+    # CLI can never transmit Account B's token down Account A's proxy tunnel.
+    cutover_applied = False
     try:
         old = current["lease"]
         identity_key = ("pool_account_id" if old.get("pool_account_id") is not None
@@ -124,8 +133,15 @@ async def apply_swap_lease(
         writer = provider.write_credentials
         if provider.write_new_account and old.get(identity_key) != new_lease.get(identity_key):
             writer = provider.write_new_account
+        if on_before_write is not None:
+            on_before_write(new_lease)
+            cutover_applied = True
         writer(session_dir / provider.cred_filename, new_lease)
     except BaseException:
+        # Roll back egress cutover if credential write failed so disk & proxy stay aligned.
+        if cutover_applied and on_before_write is not None:
+            with suppress(Exception):
+                on_before_write(current["lease"])
         # Release the unused replacement lease so a disk failure doesn't leak it.
         with suppress(Exception):
             await pool.release(new_lease["lease_id"])
