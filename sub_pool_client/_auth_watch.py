@@ -100,6 +100,8 @@ _AUTH_CODES = frozenset({
 # "credential" or "token" are exactly the false-positive generators
 # classify_error warns about, and must not be added.
 _AUTH_LITERALS = (
+    "oauth token revoked",
+    "oauth token has been revoked",
     "oauth access token has been revoked",
     "authentication_failed",
     "invalid_grant",
@@ -332,6 +334,13 @@ class AuthRecovery:
     @property
     def actions(self) -> int:
         return self._actions
+
+    def reset(self) -> None:
+        """Reset per-lease recovery budget/state after swapping to a new lease."""
+        self._last_at = float("-inf")
+        self._refreshed = False
+        self._actions = 0
+        self._exhausted_logged = False
 
     async def on_signal(self, sample: str) -> None:
         """Handle one detected auth failure. Safe to call on every match."""

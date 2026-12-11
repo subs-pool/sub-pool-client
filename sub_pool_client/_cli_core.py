@@ -1083,8 +1083,13 @@ def _extract_transcript_error_text(obj: dict[str, Any]) -> str:
             v = err_field.get(k)
             if isinstance(v, str) and v.strip():
                 parts.append(v.strip())
+        if not parts and isinstance(err_field.get("status"), (int, float)) and int(err_field["status"]) == 401:
+            parts.append("HTTP 401")
     # For `type: "system"`, require an explicit error marker (`isApiErrorMessage`
     # / `isError` / `error`) so informational system messages never match.
+    # For `type: "result"`, skip records explicitly marked `is_error: False`.
+    if rec_type == "result" and obj.get("is_error") is False and not is_err and not parts:
+        return ""
     if is_err or rec_type in ("error", "result") or parts:
         msg = obj.get("message")
         if isinstance(msg, dict):
@@ -1148,16 +1153,75 @@ def _read_claude_pid_session(session_dir: Path, child_pid: int) -> tuple[str | N
     return sid.strip(), (sess_cwd.strip() if isinstance(sess_cwd, str) and sess_cwd.strip() else None)
 
 
+CLAUDE_AUTH_ERROR_CODE = "AuthError"
+_CLAUDE_TRANSCRIPT_AUTH_MARKERS = (
+    "oauth token revoked",
+    "oauth token has been revoked",
+    "oauth access token has been revoked",
+    "oauth token has expired",
+    "authentication_failed",
+    "authentication_error",
+    "invalid_grant",
+    "invalid bearer token",
+    "invalid authentication credentials",
+)
+_CLAUDE_TRANSCRIPT_NON_AUTH_EXCLUSIONS = (
+    "cdn enforcing a region or network policy",
+    "error code: 1020",
+    "error 1020",
+    "not available in your country",
+    "not available in your region",
+    "region is not supported",
+    "unsupported region",
+    "country, region, or territory not supported",
+    "request blocked by cloudflare",
+)
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+
+
+def _looks_like_claude_transcript_auth_error(text: str, obj: dict[str, Any]) -> bool:
+    """True when an error-marked Claude transcript record signals a revoked or
+    rejected OAuth token (401 / authentication_failed / OAuth token revoked)."""
+    low = _ANSI_ESCAPE_RE.sub("", text).strip().lower().replace("’", "'")
+    if not low:
+        return False
+    if (
+        any(m in low for m in _CLAUDE_TRANSCRIPT_NON_AUTH_EXCLUSIONS)
+        or ("cloudflare" in low and ("access denied" in low or "blocked" in low))
+        or ("model:" in low and "is suspended" in low)
+    ):
+        return False
+    if any(m in low for m in _CLAUDE_TRANSCRIPT_AUTH_MARKERS):
+        return True
+    if "please run /login" in low and any(
+        k in low for k in ("oauth", "token", "401", "unauthorized", "revoked", "expired", "auth")
+    ):
+        return True
+    err_field = obj.get("error")
+    for status in (
+        obj.get("error_status"),
+        obj.get("status"),
+        err_field.get("status") if isinstance(err_field, dict) else None,
+    ):
+        if isinstance(status, (int, float)) and int(status) == 401:
+            return True
+    return False
+
+
 def scan_claude_transcript_error_line(
     line: str,
     *,
     account_blocked: Callable[[str], str | None] | None = None,
     quota_exhausted: Callable[[str], bool] | None = None,
+    detect_auth: bool = True,
     expected_session_id: str | None = None,
     min_timestamp: float | None = None,
 ) -> tuple[str, str] | None:
     """Inspect a single Claude transcript `.jsonl` line for upstream rate-limit
-    (429 / 5h limit) or account-block (verification / org-disabled) errors.
+    (429 / 5h limit), account-block (verification / org-disabled), or OAuth
+    auth-failure (401 / token revoked) errors.
     Returns `(error_code, sample_text)` or `None`."""
     s = (line or "").strip()
     if not s or not s.startswith("{"):
@@ -1188,7 +1252,22 @@ def scan_claude_transcript_error_line(
         with suppress(Exception):
             if quota_exhausted(text):
                 return "RateLimit", text[:240]
+    if detect_auth and _looks_like_claude_transcript_auth_error(text, obj):
+        return CLAUDE_AUTH_ERROR_CODE, text[:240]
     return None
+
+
+def _extract_transcript_line_timestamp(line: str) -> float | None:
+    s = (line or "").strip()
+    if not s or not s.startswith("{"):
+        return None
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return _parse_transcript_timestamp(obj.get("timestamp"))
 
 
 async def _watch_claude_transcript_errors(
@@ -1204,8 +1283,13 @@ async def _watch_claude_transcript_errors(
     cwd: str | None = None,
     initial_session_id: str | None = None,
     on_session_id: Callable[[str], None] | None = None,
+    refresh_now: Callable[[], Awaitable[bool]] | None = None,
+    verbose: bool = False,
     poll_interval_s: float = 2.0,
     trigger_swap: bool = True,
+    auth_cooldown_s: float = 20.0,
+    auth_escalate_after_s: float = 120.0,
+    auth_max_actions: int = 6,
 ) -> None:
     """Tail ONLY this child process's own Claude session `.jsonl` transcript in
     interactive TUI mode (`watch_output=False`) so 5h rate-limit / 429 and
@@ -1231,6 +1315,42 @@ async def _watch_claude_transcript_errors(
     reported: set[tuple[str, str]] = set()
     first_pid_sid: str | None = None
     last_notified_sid: str | None = None
+    auth_recovery: _auth_watch.AuthRecovery | None = None
+    auth_recovery_lease_id: str | None = current["lease"].get("lease_id")
+    if refresh_now is not None:
+        async def _tui_auth_refresh() -> bool:
+            old_lease_id = current["lease"]["lease_id"]
+            old_token = current["lease"].get("access_token")
+            ok = await refresh_now()
+            if not ok:
+                return False
+            if current["lease"]["lease_id"] != old_lease_id:
+                return True
+            new_token = current["lease"].get("access_token")
+            # Claude's /token only rotates within its expiry slack; if the pool
+            # returned the exact same access_token that Anthropic just rejected,
+            # refreshing cannot fix it — escalate immediately to report + swap.
+            if old_token and new_token == old_token:
+                return False
+            return True
+
+        async def _tui_auth_report(code: str, message: str) -> None:
+            await pool.report_error(current["lease"]["lease_id"], code, message)
+
+        async def _tui_auth_swap(reason: str) -> bool:
+            if not trigger_swap:
+                return False
+            return bool(await on_swap_needed({"reason": f"tui {reason}"}))
+
+        auth_recovery = _auth_watch.AuthRecovery(
+            refresh=_tui_auth_refresh,
+            report_error=_tui_auth_report,
+            swap=_tui_auth_swap,
+            verbose=verbose,
+            cooldown_s=auth_cooldown_s,
+            escalate_after_s=auth_escalate_after_s,
+            max_actions=auth_max_actions,
+        )
 
     def _resolve_transcript(sid: str, sess_cwd: str | None, *, allow_fallback: bool) -> Path | None:
         cached = resolved_paths.get(sid)
@@ -1341,16 +1461,45 @@ async def _watch_claude_transcript_errors(
             # Wait for the trailing newline of a half-written JSONL line.
             continue
         for raw_line in complete.decode("utf-8", errors="replace").splitlines():
+            lease_id = current["lease"]["lease_id"]
+            if auth_recovery is not None and lease_id != auth_recovery_lease_id:
+                auth_recovery.reset()
+                auth_recovery_lease_id = lease_id
+            min_ts = started_at - 2.0
+            if current.get("lease_swapped_lease_id") == lease_id:
+                min_ts = max(min_ts, float(current.get("lease_swapped_at") or 0.0))
             hit = scan_claude_transcript_error_line(
                 raw_line,
                 account_blocked=provider.account_blocked,
                 quota_exhausted=provider.quota_exhausted,
                 expected_session_id=sid,
-                min_timestamp=started_at - 2.0,
+                min_timestamp=min_ts,
             )
             if hit is None:
                 continue
             code, sample = hit
+            if code == CLAUDE_AUTH_ERROR_CODE:
+                rec_ts = _extract_transcript_line_timestamp(raw_line)
+                rotated_at = (
+                    float(current.get("token_rotated_at") or 0.0)
+                    if current.get("token_rotated_lease_id") == lease_id
+                    else 0.0
+                )
+                if rec_ts is not None and rotated_at > 0.0 and rec_ts < rotated_at:
+                    slog.event("tui_auth_signal_stale", sample=_session_log.sample(sample))
+                    continue
+                if auth_recovery is not None:
+                    slog.event("tui_auth_signal", sample=_session_log.sample(sample))
+                    before = len(auth_recovery.history)
+                    await auth_recovery.on_signal(sample)
+                    if len(auth_recovery.history) > before:
+                        slog.event(
+                            "tui_auth_recovery",
+                            steps=auth_recovery.history[before:],
+                            attempts=auth_recovery.actions,
+                        )
+                    continue
+                code = "401"
             lease_id = current["lease"]["lease_id"]
             dedupe_key = (lease_id, code)
             if dedupe_key in reported:
@@ -3007,6 +3156,8 @@ async def run_session(
                             cwd=_cwd(),
                             initial_session_id=extract_cli_session_id(child_args),
                             on_session_id=_record_tui_sid,
+                            refresh_now=_refresh_now,
+                            verbose=verbose,
                             trigger_swap=(cold_swap_active or live_swap),
                         ),
                         name=f"sp-{provider.name}-tui-transcript-watch",
@@ -3472,6 +3623,7 @@ async def _refresh_once(
     credentials file with the (now-cooled) prior account's token.
     """
     old_lease_id = current["lease"]["lease_id"]
+    prev_token = current["lease"].get("access_token")
     try:
         new = await pool.refresh_token(old_lease_id)
     except Exception as e:  # noqa: BLE001
@@ -3495,6 +3647,10 @@ async def _refresh_once(
                           **_session_log.error_fields(e))
         return False
     current["lease"] = merged
+    new_token = merged.get("access_token")
+    if new_token and new_token != prev_token:
+        current["token_rotated_at"] = time.time()
+        current["token_rotated_lease_id"] = old_lease_id
     _session_log.emit(
         "token_refresh", result="ok",
         expires_in_s=round(float(merged.get("token_expires_at") or 0) - time.time()),

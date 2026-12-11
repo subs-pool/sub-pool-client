@@ -28,6 +28,7 @@ from __future__ import annotations
 from contextlib import suppress
 import logging
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING
 
 import httpx
@@ -129,7 +130,13 @@ async def apply_swap_lease(
         with suppress(Exception):
             await pool.release(new_lease["lease_id"])
         raise
+    swapped_at = time.time()
+    new_id = new_lease["lease_id"]
     current["lease"] = new_lease
+    current["lease_swapped_at"] = swapped_at
+    current["lease_swapped_lease_id"] = new_id
+    current["token_rotated_at"] = swapped_at
+    current["token_rotated_lease_id"] = new_id
     # === End sync block.
 
     # Best-effort cleanup of the now-cooled lease. Even if release fails
