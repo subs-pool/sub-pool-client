@@ -606,7 +606,11 @@ class PooledCodexClient:
             return
         assert self._egress_info is not None
         if self._dir is not None:
-            _egress_proxy.write_codex_egress_config(self._dir)
+            _egress_proxy.write_codex_egress_config(
+                self._dir,
+                isolate_shell_proxy=_egress_proxy.should_isolate_codex_shell_proxy(os.environ),
+                ambient_proxy_env=os.environ,
+            )
         if self._egress_proxy is not None:
             self._egress_proxy.update_egress(self._egress_info, close_tunnels=True)
             return

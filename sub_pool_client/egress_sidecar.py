@@ -54,6 +54,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import socket
 import ssl
 import sys
 import time
@@ -88,6 +89,32 @@ DEFAULT_NO_PROXY_ENTRIES: tuple[str, ...] = (
     "127.0.0.1",
     "::1",
     ".local",
+)
+# IPv4 private / link-local CIDRs only: do NOT include IPv6 CIDRs (`fc00::/7`,
+# `fe80::/10`) because Python `httpx`'s `URLPattern` parser treats them as
+# `host:port` and raises `httpx.InvalidURL: Invalid port: ':'` at client init.
+DEFAULT_PRIVATE_NO_PROXY_ENTRIES: tuple[str, ...] = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+)
+_CODEX_SHELL_PROXY_EXCLUDES: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SUB_POOL_AMBIENT_*",
+)
+_AMBIENT_PROXY_RESTORE_KEYS: tuple[str, ...] = (
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
 )
 # Codex CLI defaults `features.system_proxy_fallback = true`, which falls back
 # to OS system proxy resolution (returning Direct when no OS proxy is set) on
@@ -163,32 +190,252 @@ def _strip_codex_feature_key_re(key: str) -> str:
     return r'^(?:"' + re.escape(key) + r'"|\'' + re.escape(key) + r'\'|' + re.escape(key) + r')\s*='
 
 
-def _codex_egress_config_valid(toml_text: str) -> bool:
-    """Validate patched TOML when `tomllib`/`tomli` is available.
-
-    Ensures the document parses cleanly and enforces both egress flags as
-    `False` in `[features]` (and not overridden to `True` in any profile).
-    On Python < 3.11 without `tomli`, conservatively rejects documents that
-    contain multiline strings or raw occurrences of risky feature keys set to
-    `true` so unparseable TOML fails closed to `_CODEX_EGRESS_MINIMAL_CONFIG`.
-    """
-    toml_mod = None
+def _load_toml_module():
     try:
-        import tomllib as toml_mod  # type: ignore[import-not-found,no-redef]
+        import tomllib as toml_mod  # type: ignore[import-not-found]
+        return toml_mod
     except ImportError:
         try:
             import tomli as toml_mod  # type: ignore[import-not-found,no-redef]
+            return toml_mod
         except ImportError:
-            toml_mod = None
+            return None
+
+
+def _toml_key(k: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", k):
+        return k
+    return json.dumps(k)
+
+
+def _toml_value(v: Any) -> str | None:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    if isinstance(v, list):
+        rendered: list[str] = []
+        for item in v:
+            r = _toml_value(item)
+            if r is None:
+                return None
+            rendered.append(r)
+        return "[" + ", ".join(rendered) + "]"
+    if isinstance(v, dict):
+        pairs: list[str] = []
+        for dk, dv in v.items():
+            rv = _toml_value(dv)
+            if rv is None:
+                return None
+            pairs.append(f"{_toml_key(str(dk))} = {rv}")
+        return "{ " + ", ".join(pairs) + " }"
+    return None
+
+
+def _extract_ambient_proxy_restore_map(
+    ambient_proxy_env: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Extract non-empty host proxy vars (never our own local sidecar URL)
+    so Codex `[shell_environment_policy.set]` restores the user's original
+    host proxy inside agent shell commands."""
+    if ambient_proxy_env is None:
+        return {}
+    clean = strip_nested_egress_proxy_env(ambient_proxy_env)
+    restored: dict[str, str] = {}
+    for k in _AMBIENT_PROXY_RESTORE_KEYS:
+        v = (clean.get(k) or "").strip()
+        if v:
+            restored[k] = v
+    return restored
+
+
+def _merge_codex_shell_env_policy(
+    existing_policy: Mapping[str, Any] | None,
+    *,
+    ambient_proxy_env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Merge proxy-isolation excludes (and optional ambient host proxy restore)
+    into a Codex `shell_environment_policy` table without losing user settings."""
+    merged: dict[str, Any] = dict(existing_policy) if isinstance(existing_policy, Mapping) else {}
+
+    raw_excl = merged.get("exclude")
+    excl_list: list[str] = [str(x) for x in raw_excl] if isinstance(raw_excl, list) else []
+    seen_excl = {x.lower() for x in excl_list}
+    for pat in _CODEX_SHELL_PROXY_EXCLUDES:
+        if pat.lower() not in seen_excl:
+            excl_list.append(pat)
+            seen_excl.add(pat.lower())
+    merged["exclude"] = excl_list
+
+    inherit_mode = str(merged.get("inherit") or "all").strip().lower()
+    restore_map = _extract_ambient_proxy_restore_map(ambient_proxy_env)
+    if restore_map and inherit_mode != "none":
+        raw_set = merged.get("set")
+        set_map: dict[str, Any] = dict(raw_set) if isinstance(raw_set, Mapping) else {}
+        existing_set_lower = {str(k).lower() for k in set_map}
+        for k, v in restore_map.items():
+            if k.lower() not in existing_set_lower:
+                set_map[k] = v
+        if set_map:
+            merged["set"] = set_map
+
+    return merged
+
+
+def _render_shell_environment_policy_toml(policy: Mapping[str, Any]) -> str:
+    lines: list[str] = ["[shell_environment_policy]"]
+    subtables: list[tuple[str, Mapping[str, Any]]] = []
+    for k, v in policy.items():
+        if isinstance(v, Mapping):
+            subtables.append((str(k), v))
+            continue
+        rv = _toml_value(v)
+        if rv is not None:
+            lines.append(f"{_toml_key(str(k))} = {rv}")
+    for sub_k, sub_v in subtables:
+        if not sub_v:
+            continue
+        lines.append("")
+        lines.append(f"[shell_environment_policy.{_toml_key(sub_k)}]")
+        for dk, dv in sub_v.items():
+            rv = _toml_value(dv)
+            if rv is not None:
+                lines.append(f"{_toml_key(str(dk))} = {rv}")
+    return "\n".join(lines)
+
+
+def _toml_bracket_delta(line: str) -> int:
+    """Net change in `[`/`]` and `{`/`}` depth outside TOML strings/comments."""
+    delta = 0
+    in_quote: str | None = None
+    escaped = False
+    for ch in line:
+        if in_quote:
+            if in_quote == '"' and not escaped and ch == "\\":
+                escaped = True
+                continue
+            if ch == in_quote and not escaped:
+                in_quote = None
+            escaped = False
+            continue
+        if ch == "#":
+            break
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch in ("[", "{"):
+            delta += 1
+        elif ch in ("]", "}"):
+            delta -= 1
+    return delta
+
+
+def _strip_shell_environment_policy_toml(toml_text: str) -> str:
+    """Remove any existing top-level `shell_environment_policy` keys/tables so a
+    cleanly merged `[shell_environment_policy]` block can be appended."""
+    lines = toml_text.splitlines()
+    out: list[str] = []
+    current_table: str | None = None
+    in_sep_table = False
+    multiline_delim: str | None = None
+    skip_bracket_depth = 0
+
+    sep_tbl_re = re.compile(
+        r'^(?:shell_environment_policy|"shell_environment_policy"|\'shell_environment_policy\')(?:\s*\.|$)'
+    )
+    sep_key_re = re.compile(
+        r'^(?:shell_environment_policy|"shell_environment_policy"|\'shell_environment_policy\')\s*(?:=|\.)'
+    )
+
+    for line in lines:
+        if multiline_delim is not None:
+            if not in_sep_table and skip_bracket_depth <= 0:
+                out.append(line)
+            if line.count(multiline_delim) % 2 == 1:
+                multiline_delim = None
+            continue
+        if skip_bracket_depth > 0:
+            skip_bracket_depth += _toml_bracket_delta(line)
+            continue
+        for delim in ('"""', "'''"):
+            if delim in line and line.count(delim) % 2 == 1:
+                multiline_delim = delim
+                break
+        if multiline_delim is not None:
+            if not in_sep_table:
+                out.append(line)
+            continue
+
+        m_tbl = _TOML_TABLE_RE.match(line)
+        if m_tbl is not None:
+            is_array_table = m_tbl.group(1) is not None
+            tbl_name = (m_tbl.group(1) if is_array_table else m_tbl.group(2)).strip()
+            current_table = tbl_name
+            in_sep_table = bool(sep_tbl_re.match(tbl_name))
+            if not in_sep_table:
+                out.append(line)
+            continue
+
+        if in_sep_table:
+            continue
+
+        if current_table is None and sep_key_re.match(line.lstrip()):
+            depth = _toml_bracket_delta(line)
+            if depth > 0:
+                skip_bracket_depth = depth
+            continue
+
+        out.append(line)
+
+    return "\n".join(out)
+
+
+def _build_codex_minimal_config(
+    *,
+    isolate_shell_proxy: bool = True,
+    ambient_proxy_env: Mapping[str, str] | None = None,
+) -> str:
+    if not isolate_shell_proxy:
+        return _CODEX_EGRESS_MINIMAL_CONFIG
+    policy = _merge_codex_shell_env_policy(None, ambient_proxy_env=ambient_proxy_env)
+    return (
+        _CODEX_EGRESS_MINIMAL_CONFIG
+        + "\n"
+        + _render_shell_environment_policy_toml(policy)
+        + "\n"
+    )
+
+
+def _codex_egress_config_valid(
+    toml_text: str,
+    *,
+    require_shell_proxy_isolation: bool = False,
+) -> bool:
+    """Validate patched TOML when `tomllib`/`tomli` is available.
+
+    Ensures the document parses cleanly and enforces both egress flags as
+    `False` in `[features]` (and not overridden to `True` in any profile),
+    and when `require_shell_proxy_isolation` is set, verifies that
+    `[shell_environment_policy].exclude` strips all sidecar proxy vars.
+    """
+    toml_mod = _load_toml_module()
     if toml_mod is None:
         if '"""' in toml_text or "'''" in toml_text:
             return False
         if re.search(r'(?:system_proxy_fallback|respect_system_proxy)\s*=\s*true', toml_text, re.IGNORECASE):
             return False
-        return (
+        base_ok = (
             "system_proxy_fallback = false" in toml_text
             and "respect_system_proxy = false" in toml_text
         )
+        if not base_ok:
+            return False
+        if require_shell_proxy_isolation:
+            return "[shell_environment_policy]" in toml_text and "HTTPS_PROXY" in toml_text
+        return True
     try:
         data = toml_mod.loads(toml_text)
     except Exception:  # noqa: BLE001
@@ -209,19 +456,37 @@ def _codex_egress_config_valid(toml_text: str) -> bool:
             if isinstance(pf, dict):
                 if pf.get("system_proxy_fallback") is True or pf.get("respect_system_proxy") is True:
                     return False
+    if require_shell_proxy_isolation:
+        sep = data.get("shell_environment_policy")
+        if not isinstance(sep, dict):
+            return False
+        excl = sep.get("exclude")
+        if not isinstance(excl, list):
+            return False
+        excl_lower = {str(x).lower() for x in excl}
+        if not all(p.lower() in excl_lower for p in _CODEX_SHELL_PROXY_EXCLUDES):
+            return False
     return True
 
 
-def patch_codex_egress_config_toml(raw: str) -> str:
+def patch_codex_egress_config_toml(
+    raw: str,
+    *,
+    isolate_shell_proxy: bool = True,
+    ambient_proxy_env: Mapping[str, str] | None = None,
+) -> str:
     """Return a TOML config string enforcing `system_proxy_fallback = false`
     and `respect_system_proxy = false` in `[features]` (and any
-    `[profiles.<p>]` / `[profiles.<p>.features]` table).
+    `[profiles.<p>]` / `[profiles.<p>.features]` table), and — when
+    `isolate_shell_proxy=True` — configuring `[shell_environment_policy]` so
+    agent-spawned shell commands do not inherit `sp-codex`'s local loopback
+    proxy env vars (while restoring any pre-existing host ambient proxy).
 
     Required for Codex's interactive TUI managed `app-server` daemon, which
     reads `$CODEX_HOME/config.toml` and does not inherit `-c` CLI flags.
     Preserves all other user settings cleanly without mutating the source file.
     Validates with `tomllib`/`tomli` and falls back to a minimal fail-closed
-    config if the patched document is invalid or misses either flag.
+    config if the patched document is invalid or misses required invariants.
     """
     lines = raw.splitlines()
     out: list[str] = []
@@ -346,12 +611,40 @@ def patch_codex_egress_config_toml(raw: str) -> str:
             _emit_overrides()
 
     result = CODEX_EGRESS_CONFIG_MARKER + "\n" + "\n".join(out) + "\n"
-    if not _codex_egress_config_valid(result):
+    if isolate_shell_proxy:
+        existing_sep: Mapping[str, Any] | None = None
+        toml_mod = _load_toml_module()
+        if toml_mod is not None:
+            try:
+                parsed_pre = toml_mod.loads(result)
+                sep_val = parsed_pre.get("shell_environment_policy")
+                if isinstance(sep_val, Mapping):
+                    existing_sep = sep_val
+            except Exception:  # noqa: BLE001
+                return _build_codex_minimal_config(
+                    isolate_shell_proxy=True,
+                    ambient_proxy_env=ambient_proxy_env,
+                )
+        stripped_body = _strip_shell_environment_policy_toml(result).rstrip()
+        merged_sep = _merge_codex_shell_env_policy(
+            existing_sep,
+            ambient_proxy_env=ambient_proxy_env,
+        )
+        result = (
+            stripped_body
+            + "\n\n"
+            + _render_shell_environment_policy_toml(merged_sep)
+            + "\n"
+        )
+    if not _codex_egress_config_valid(result, require_shell_proxy_isolation=isolate_shell_proxy):
         log.warning(
             "codex egress config.toml validation failed after patching; "
             "falling back to minimal fail-closed config",
         )
-        return _CODEX_EGRESS_MINIMAL_CONFIG
+        return _build_codex_minimal_config(
+            isolate_shell_proxy=isolate_shell_proxy,
+            ambient_proxy_env=ambient_proxy_env,
+        )
     return result
 
 
@@ -647,9 +940,13 @@ def check_codex_egress_conflicts(
 def write_codex_egress_config(
     codex_home: Path,
     source_config: Path | None = None,
+    *,
+    isolate_shell_proxy: bool = True,
+    ambient_proxy_env: Mapping[str, str] | None = None,
 ) -> Path:
     """Write a session-private `config.toml` under `codex_home` disabling
-    Codex's fail-open system proxy fallback.
+    Codex's fail-open system proxy fallback and (by default) isolating
+    agent-spawned shell commands from `sp-codex`'s local loopback proxy env.
 
     Never writes through a symlink: if `codex_home/config.toml` is a symlink
     to the user's persistent config, reads the existing text, unlinks the
@@ -663,7 +960,11 @@ def write_codex_egress_config(
     if read_from is not None:
         with suppress(OSError):
             raw = read_from.read_text(encoding="utf-8")
-    patched = patch_codex_egress_config_toml(raw)
+    patched = patch_codex_egress_config_toml(
+        raw,
+        isolate_shell_proxy=isolate_shell_proxy,
+        ambient_proxy_env=ambient_proxy_env,
+    )
     if dst.is_symlink():
         dst.unlink()
     tmp = dst.with_name(f".config.toml.sp-tmp-{os.getpid()}-{secrets.token_hex(4)}")
@@ -701,6 +1002,92 @@ AMBIENT_ALL_PROXY_ENV_VAR = "SUB_POOL_AMBIENT_ALL_PROXY"
 AMBIENT_NO_PROXY_ENV_VAR = "SUB_POOL_AMBIENT_NO_PROXY"
 SYNCED_TZ_MARKER_ENV_VAR = "SUB_POOL_EGRESS_SYNCED_TZ"
 DISABLE_TELEMETRY_ENV_VAR = "SUB_POOL_EGRESS_DISABLE_TELEMETRY"
+INHERIT_SHELL_PROXY_ENV_VAR = "SUB_POOL_EGRESS_INHERIT_SHELL_PROXY"
+
+
+def should_isolate_codex_shell_proxy(env: Mapping[str, str] | None = None) -> bool:
+    """Return True unless `SUB_POOL_EGRESS_INHERIT_SHELL_PROXY` opts out.
+
+    By default, `sp-codex` strips its own loopback sidecar proxy variables from
+    agent-spawned shell commands via Codex's `[shell_environment_policy]` while
+    restoring any pre-existing host ambient proxy. Codex itself still routes
+    100% of its OpenAI traffic through the egress gateway.
+    """
+    src = os.environ if env is None else env
+    val = (src.get(INHERIT_SHELL_PROXY_ENV_VAR) or "").strip().lower()
+    return val not in ("1", "true", "yes", "on")
+
+
+def _detect_local_private_no_proxy_entries() -> tuple[str, ...]:
+    """Return this host's hostname and non-public (private/loopback/link-local)
+    interface IPs without blocking DNS or emitting network packets.
+
+    Used as a universal `NO_PROXY` safeguard so container/sandbox local service
+    traffic (e.g. `172.20.x.x` in Python clients that ignore CIDR entries)
+    bypasses the local egress sidecar even for CLIs without shell env isolation.
+    Public IPs are never returned.
+    """
+    entries: list[str] = []
+    seen: set[str] = set()
+
+    def _add_token(tok: str) -> None:
+        t = (tok or "").strip()
+        if not t or any(c.isspace() or c == "," for c in t):
+            return
+        k = t.lower()
+        if k not in seen:
+            seen.add(k)
+            entries.append(t)
+
+    def _add_private_ip(raw_ip: str) -> None:
+        s = (raw_ip or "").split("%", 1)[0].strip()
+        if not s:
+            return
+        try:
+            addr = ipaddress.ip_address(s)
+        except ValueError:
+            return
+        if addr.is_private or addr.is_loopback or addr.is_link_local:
+            _add_token(str(addr))
+
+    hostname = ""
+    try:
+        hostname = (socket.gethostname() or "").strip()
+    except OSError:
+        hostname = ""
+    if hostname:
+        _add_token(hostname)
+
+    # Kernel route table lookup via UDP connect (sends zero packets on the wire).
+    for probe_dest in (
+        ("192.0.2.1", 1),
+        ("10.255.255.255", 1),
+        ("172.16.0.1", 1),
+        ("192.168.0.1", 1),
+    ):
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.connect(probe_dest)
+                _add_private_ip(sock.getsockname()[0])
+            finally:
+                sock.close()
+        except OSError:
+            pass
+
+    # Parse `/etc/hosts` for container-assigned IP matching `hostname` (zero DNS).
+    if hostname:
+        hn_lower = hostname.lower()
+        with suppress(OSError):
+            for line in Path("/etc/hosts").read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.split("#", 1)[0].strip()
+                if not stripped:
+                    continue
+                parts = stripped.split()
+                if len(parts) >= 2 and any(alias.lower() == hn_lower for alias in parts[1:]):
+                    _add_private_ip(parts[0])
+
+    return tuple(entries)
 
 _LOCALE_ENV_KEYS: tuple[str, ...] = (
     "LC_ALL",
@@ -1683,7 +2070,22 @@ class LocalEgressProxy:
         clean_existing = strip_nested_egress_proxy_env(existing_env)
         no_proxy_parts = [p for p in (clean_existing.get("NO_PROXY"), clean_existing.get("no_proxy")) if p]
         raw_no_proxy = ",".join(no_proxy_parts)
-        no_proxy = merge_no_proxy(strip_egress_from_no_proxy(raw_no_proxy, self._domains))
+        has_ambient_proxy = bool(
+            self._ambient_https_proxy or self._ambient_http_proxy or self._ambient_all_proxy
+        )
+        default_extra: list[str] = list(DEFAULT_NO_PROXY_ENTRIES)
+        if not has_ambient_proxy:
+            default_extra.extend(DEFAULT_PRIVATE_NO_PROXY_ENTRIES)
+        local_safe = strip_egress_from_no_proxy(
+            ",".join(_detect_local_private_no_proxy_entries()),
+            self._domains,
+        )
+        if local_safe:
+            default_extra.extend(t for t in local_safe.split(",") if t)
+        no_proxy = merge_no_proxy(
+            strip_egress_from_no_proxy(raw_no_proxy, self._domains),
+            extra=default_extra,
+        )
         out = {
             "HTTPS_PROXY": self.proxy_url,
             "https_proxy": self.proxy_url,
@@ -2434,9 +2836,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "DEFAULT_EGRESS_DOMAINS",
     "DEFAULT_NO_PROXY_ENTRIES",
+    "DEFAULT_PRIVATE_NO_PROXY_ENTRIES",
     "DISABLE_TELEMETRY_ENV_VAR",
     "EgressRequiredError",
     "HARBOR_ENV_VAR",
+    "INHERIT_SHELL_PROXY_ENV_VAR",
     "NO_EGRESS_ENV_VAR",
     "SIDECAR_PROTOCOL_VERSION",
     "SYNC_LOCALE_ENV_VAR",
@@ -2459,6 +2863,7 @@ __all__ = [
     "parse_egress_file_data",
     "require_egress_or_raise",
     "run_sidecar",
+    "should_isolate_codex_shell_proxy",
     "should_sync_locale",
     "should_sync_tz",
     "standalone_path",

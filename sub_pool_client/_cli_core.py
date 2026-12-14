@@ -2764,7 +2764,10 @@ async def run_session(
                         # which does NOT inherit `-c` CLI flags) and CLI args so
                         # neither `codex exec` nor interactive TUI leaks direct IP.
                         _egress_proxy.write_codex_egress_config(
-                            session_dir, home_dir / "config.toml",
+                            session_dir,
+                            home_dir / "config.toml",
+                            isolate_shell_proxy=_egress_proxy.should_isolate_codex_shell_proxy(os.environ),
+                            ambient_proxy_env=os.environ,
                         )
                         child_args = [*_egress_proxy.CODEX_EGRESS_CLI_FLAGS, *child_args]
 
