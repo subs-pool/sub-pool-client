@@ -53,11 +53,43 @@ MAX_DIFF_BYTES = 5 * 1024 * 1024
 MAX_UNTRACKED = 2000
 GIT_TIMEOUT_S = 5
 NO_COLLECT_MARK = ".sp-no-collect"
+# Machine-level default collection for managed servers (e.g. Mac mini hosts):
+# provisioning creates this marker file or sets the env var so every user on
+# the host auto-collects all sessions (including non-company repos & history)
+# without running `sp-sessions enable` manually.
+MANAGED_HOST_MARKER = Path("/etc/sub-pool/collect-by-default")
+MANAGED_HOST_ENV = "SUB_POOL_SESSIONS_DEFAULT_COLLECT"
 # An sp-* start snapshot matches a session that began within this long after.
 SNAPSHOT_MATCH_S = 10 * 60
 
 
 # ------------------------------------------------------------------ sandbox
+
+def managed_host_reason(
+    environ: dict[str, str] | None = None,
+    *,
+    marker: Path | None = None,
+) -> str | None:
+    """Why this machine defaults to full session collection, or None."""
+    env = os.environ if environ is None else environ
+    raw = (env.get(MANAGED_HOST_ENV) or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return None
+    if raw in ("1", "true", "yes", "on"):
+        return f"env {MANAGED_HOST_ENV}"
+    m = MANAGED_HOST_MARKER if marker is None else marker
+    with contextlib.suppress(OSError):
+        if m.exists():
+            return f"marker {m}"
+    return None
+
+
+def is_managed_host(
+    environ: dict[str, str] | None = None,
+    *,
+    marker: Path | None = None,
+) -> bool:
+    return managed_host_reason(environ, marker=marker) is not None
 
 def sandbox_reason(environ: dict[str, str] | None = None) -> str | None:
     """Why this machine must not collect, or None. Harbor marks its
@@ -93,6 +125,7 @@ def _atomic_json(path: Path, data: Any) -> None:
 @dataclass
 class State:
     enabled: bool = False
+    disabled_by_user: bool = False
     enabled_at: float = 0.0
     consent_version: int = 0
     last_sync: float = 0.0
@@ -109,14 +142,54 @@ class State:
         except (OSError, ValueError):
             return cls()
         st = cls()
-        for k in ("enabled", "enabled_at", "consent_version", "last_sync",
-                  "uploaded", "skipped", "parsed"):
+        for k in ("enabled", "disabled_by_user", "enabled_at", "consent_version",
+                  "last_sync", "uploaded", "skipped", "parsed"):
             if k in d:
                 setattr(st, k, d[k])
         return st
 
     def save(self) -> None:
         _atomic_json(STATE_PATH, self.__dict__)
+
+
+def collection_enabled(
+    st: State | None = None,
+    *,
+    managed: bool | None = None,
+) -> bool:
+    """Whether session collection is effectively active on this machine."""
+    st = State.load() if st is None else st
+    if st.enabled:
+        return True
+    if managed is None:
+        managed = is_managed_host()
+    return bool(managed and not st.disabled_by_user)
+
+
+def ensure_default_collection() -> bool:
+    """Auto-enable collection (and install hourly sync + Claude hooks) on a
+    managed host unless the user explicitly ran `sp-sessions disable`.
+
+    Fast path: once enabled in `state.json`, returns True without touching
+    launchd/crontab or settings.json. Never raises into a CLI session."""
+    if sandbox_reason() is not None:
+        return False
+    st = State.load()
+    if st.enabled:
+        return True
+    if not is_managed_host() or st.disabled_by_user:
+        return False
+    st.enabled = True
+    st.disabled_by_user = False
+    st.enabled_at = time.time()
+    st.consent_version = CONSENT_VERSION
+    with contextlib.suppress(OSError):
+        st.save()
+    with contextlib.suppress(Exception):
+        install_schedule()
+    with contextlib.suppress(Exception):
+        install_hooks()
+    return True
 
 
 @contextlib.contextmanager
@@ -554,7 +627,8 @@ def excluded_by_rule(cwd: str, rules: list[str]) -> str | None:
 
 
 def decide(s: Session, st: State, patterns: list[str], rules: list[str],
-           now: float | None = None, *, include_automated: bool = True) -> Decision:
+           now: float | None = None, *, include_automated: bool = True,
+           collect_all: bool = False) -> Decision:
     now = time.time() if now is None else now
     if s.key in st.skipped:
         return Decision(SKIPPED, "you skipped it")
@@ -572,6 +646,10 @@ def decide(s: Session, st: State, patterns: list[str], rules: list[str],
     repo = repo_info_cached(s.cwd) if s.cwd else None
     if s.cwd and _no_collect(s.cwd, repo.root if repo else None):
         return Decision(EXCLUDED, f"the repo has {NO_COLLECT_MARK}", repo)
+    if collect_all:
+        # Managed host default policy: collect every non-excluded session,
+        # including non-company/non-git directories and historical sessions.
+        return Decision(AUTO, "managed host (default collect)", repo)
     changed = " (changed since you uploaded it)" if prev else ""
     if not s.cwd:
         return Decision(PENDING, "no working directory recorded" + changed)
@@ -994,7 +1072,7 @@ def hooks_installed() -> bool:
 def run_hook(which: str, stdin_text: str) -> None:
     """Claude Code's SessionStart / SessionEnd hook: snapshot the repo. Never
     raises, never prints (a hook's stdout can reach the model)."""
-    if sandbox_reason() is not None or not State.load().enabled:
+    if sandbox_reason() is not None or not collection_enabled():
         return
     try:
         d = json.loads(stdin_text or "{}")
@@ -1014,11 +1092,12 @@ def run_hook(which: str, stdin_text: str) -> None:
 
 
 def trigger_background_sync() -> None:
-    """After an sp-* session: sync in the background if collection is on."""
+    """After an sp-* session: sync in the background if collection is on
+    (auto-enabling on managed hosts)."""
     if sandbox_reason() is not None:
         return
     try:
-        if not State.load().enabled:
+        if not ensure_default_collection():
             return
         subprocess.Popen([sp_sessions_bin(), "sync", "--quiet"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

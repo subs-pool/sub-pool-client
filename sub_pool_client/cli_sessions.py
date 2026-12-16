@@ -305,7 +305,8 @@ def enable(yes: bool) -> None:
     if not yes and not click.confirm("Turn on session collection? / 开启收集？", default=False):
         _die("not enabled.", 1)
     st = S.State.load()
-    st.enabled, st.enabled_at, st.consent_version = True, time.time(), S.CONSENT_VERSION
+    st.enabled, st.disabled_by_user = True, False
+    st.enabled_at, st.consent_version = time.time(), S.CONSENT_VERSION
     st.save()
     problems = []
     try:
@@ -317,9 +318,13 @@ def enable(yes: bool) -> None:
         S.install_hooks()
     except Exception as e:  # noqa: BLE001
         problems.append(f"Claude Code hooks not installed: {e}")
-    click.echo(f"Enabled. Sync: {where or 'not scheduled'}. "
-               "Sessions from before now are listed by `sp-sessions pending`, "
-               "never sent on their own.")
+    if S.is_managed_host():
+        click.echo(f"Enabled. Sync: {where or 'not scheduled'}. "
+                   "Managed host mode: all non-excluded sessions (including history) sync automatically.")
+    else:
+        click.echo(f"Enabled. Sync: {where or 'not scheduled'}. "
+                   "Sessions from before now are listed by `sp-sessions pending`, "
+                   "never sent on their own.")
     for p in problems:
         click.echo(f"[sp-sessions] {p}", err=True)
 
@@ -328,10 +333,13 @@ def enable(yes: bool) -> None:
 def disable() -> None:
     st = S.State.load()
     st.enabled = False
+    st.disabled_by_user = True
     st.save()
     S.remove_schedule()
     S.remove_hooks()
-    click.echo("Disabled. Already uploaded sessions stay on the pool "
+    note = (" (overrides this managed host's default until `sp-sessions enable`)"
+            if S.is_managed_host() else "")
+    click.echo(f"Disabled{note}. Already uploaded sessions stay on the pool "
                "(`sp-sessions delete ID` removes yours).")
 
 
@@ -343,8 +351,29 @@ def _include_automated() -> bool:
 _INCLUDE_AUTOMATED = [False]
 
 
-def _decide(sess: S.Session, state: S.State, patterns: list[str], rules: list[str]) -> S.Decision:
-    return S.decide(sess, state, patterns, rules, include_automated=_INCLUDE_AUTOMATED[0])
+def _decide(sess: S.Session, state: S.State, patterns: list[str], rules: list[str],
+            *, collect_all: bool | None = None) -> S.Decision:
+    if collect_all is None:
+        collect_all = S.is_managed_host()
+    return S.decide(sess, state, patterns, rules,
+                    include_automated=_INCLUDE_AUTOMATED[0],
+                    collect_all=collect_all)
+
+
+def _upload_kind_for_auto(d: S.Decision, pol: dict, *, collect_all: bool) -> str:
+    """Pick the server `upload_kind` for an automatic sync upload.
+
+    Managed hosts send `'managed'` when the server supports it (so non-company
+    and non-git repos are admitted while personal laptops keep strict company-
+    remote enforcement on `'auto'`). Against an older server without `'managed'`,
+    fall back to `'auto'` for company repos and `'manual'` otherwise."""
+    if not collect_all:
+        return "auto"
+    if "managed" in (pol.get("upload_kinds") or ()):
+        return "managed"
+    if d.repo and S.is_company(d.repo.remote, pol.get("auto_remotes") or []):
+        return "auto"
+    return "manual"
 
 
 def _rules() -> list[str]:
@@ -357,9 +386,18 @@ def _rules() -> list[str]:
 def status(show_all: bool) -> None:
     st = S.State.load()
     sandbox = S.sandbox_reason()
-    click.echo(f"collection   {'on' if st.enabled else 'off'}"
+    managed_why = S.managed_host_reason()
+    effective_on = S.collection_enabled(st, managed=managed_why is not None)
+    state_label = "on" if effective_on else "off"
+    if not st.enabled and effective_on:
+        state_label = "on (managed host default — activates on next run)"
+    elif not effective_on and managed_why and st.disabled_by_user:
+        state_label = "off (disabled by user)"
+    click.echo(f"collection   {state_label}"
                + (f" since {_when(st.enabled_at)}" if st.enabled else "")
                + (f" — but not here ({sandbox})" if sandbox else ""))
+    if managed_why:
+        click.echo(f"managed host yes ({managed_why}) — collecting all sessions by default")
     click.echo(f"last sync    {_when(st.last_sync)}")
     click.echo(f"schedule     {S.schedule_state()}")
     click.echo(f"claude hooks {'installed' if S.hooks_installed() else 'not installed'}")
@@ -400,8 +438,12 @@ def status(show_all: bool) -> None:
 def sync(dry_run: bool, quiet: bool) -> None:
     if S.sandbox_reason():
         return
-    st = S.State.load()
-    if not st.enabled:
+    managed = S.is_managed_host()
+    if dry_run:
+        active = S.collection_enabled(managed=managed)
+    else:
+        active = S.ensure_default_collection()
+    if not active:
         if not quiet:
             click.echo("collection is off — `sp-sessions enable` first.")
         return
@@ -430,10 +472,11 @@ def sync(dry_run: bool, quiet: bool) -> None:
             rules = _rules()
             sent = failed = 0
             for s in sessions:
-                d = _decide(s, st, pol.get("auto_remotes") or [], rules)
+                d = _decide(s, st, pol.get("auto_remotes") or [], rules, collect_all=managed)
                 if d.action != S.AUTO:
                     continue
-                ok, msg = _upload(c, s, "auto", d.repo, pol, st,
+                upload_kind = _upload_kind_for_auto(d, pol, collect_all=managed)
+                ok, msg = _upload(c, s, upload_kind, d.repo, pol, st,
                                   dry_run=dry_run)
                 if ok:
                     sent += 1

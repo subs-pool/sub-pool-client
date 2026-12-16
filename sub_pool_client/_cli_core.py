@@ -3625,12 +3625,13 @@ def _cwd() -> str | None:
 
 
 def _sessions_on_start(provider: str) -> None:
-    """With collection on, snapshot the repo before the CLI touches it (the
-    session's start state; see _sessions.record_wrapper_start). Best-effort."""
+    """With collection on (or auto-enabled on a managed host), snapshot the
+    repo before the CLI touches it (the session's start state; see
+    _sessions.record_wrapper_start). Best-effort."""
     if provider not in _COLLECTED or _sessions.sandbox_reason() is not None:
         return
     try:
-        if _sessions.State.load().enabled and (cwd := _cwd()):
+        if _sessions.ensure_default_collection() and (cwd := _cwd()):
             _sessions.record_wrapper_start(cwd, provider)
     except Exception as e:  # noqa: BLE001
         log.debug("session start snapshot skipped: %s", e)
