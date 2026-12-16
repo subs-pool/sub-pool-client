@@ -43,6 +43,7 @@ class HealthWatcher:
         on_unhealthy: Callable[[dict[str, Any]], Awaitable[None]],
         on_healthy: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         interval_s: float = 30.0,
+        stop_event: asyncio.Event | None = None,
     ):
         # `fetch` is a no-argument coroutine that returns the health dict
         # — passed as a closure so it captures the *current* lease id
@@ -54,15 +55,34 @@ class HealthWatcher:
         # uses `token_expires_at` to catch a token rotated out from under it).
         self._on_healthy = on_healthy
         self._interval_s = interval_s
+        self._stop_event = stop_event
+
+    async def _sleep_or_stop(self, delay_s: float) -> bool:
+        """Sleep `delay_s` seconds; return True if `stop_event` fired."""
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is None:
+            await asyncio.sleep(delay_s)
+            return False
+        if stop_event.is_set():
+            return True
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay_s)
+            return True
+        except asyncio.TimeoutError:
+            return stop_event.is_set()
 
     async def run(self) -> None:
         # Re-leases attempted since the lease was last seen alive. A tick that
         # still finds it gone means the previous attempt failed.
+        stop_event = getattr(self, "_stop_event", None)
         reacquires = 0
         while True:
             try:
-                await asyncio.sleep(jittered(self._interval_s * 2 ** reacquires))
+                if await self._sleep_or_stop(jittered(self._interval_s * 2 ** reacquires)):
+                    return
             except asyncio.CancelledError:
+                return
+            if stop_event is not None and stop_event.is_set():
                 return
             try:
                 data = await self._fetch()
@@ -124,6 +144,8 @@ class HealthWatcher:
                 log.debug("health probe unexpected: %s", e)
                 continue
 
+            if stop_event is not None and stop_event.is_set():
+                return
             reacquires = 0
             if data.get("healthy"):
                 if self._on_healthy is not None:

@@ -122,6 +122,9 @@ class PooledCodexClient:
         # Codex tokens run ~10 days) sleep so it reschedules against the NEW
         # account's token expiry.
         self._poll_wake = asyncio.Event()
+        # Cooperative shutdown signal for background HTTP loops so exiting
+        # never hard-cancels an in-flight `httpx` call on a caller-shared pool.
+        self._stop_event = asyncio.Event()
 
     async def __aenter__(self) -> "PooledCodexClient":
         key = dir_key(
@@ -135,7 +138,13 @@ class PooledCodexClient:
         await sweep_stale_dirs_once()
         self._dir = shared_dir(key)
         self._entered_at = time.time()
-        await self._join_or_acquire_lease()
+        try:
+            await self._join_or_acquire_lease()
+        except BaseException:
+            if self._owned_http:
+                with contextlib.suppress(Exception):
+                    await self._http.aclose()
+            raise
         try:
             await self._sync_egress_proxy()
         except BaseException:
@@ -159,14 +168,24 @@ class PooledCodexClient:
             self._health_task = asyncio.create_task(self._health_loop())
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
-        for attr in ("_poll_task", "_health_task", "_heartbeat_task"):
+        self._stop_event.set()
+        self._poll_wake.set()
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._heartbeat_task
+            self._heartbeat_task = None
+        for attr in ("_poll_task", "_health_task"):
             t = getattr(self, attr, None)
             if t is not None:
-                t.cancel()
-                try:
-                    await t
-                except (asyncio.CancelledError, Exception):
-                    pass
+                if not t.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(t), timeout=2.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                        if not t.done():
+                            t.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await t
                 setattr(self, attr, None)
         await shielded_cleanup(
             self._egress_proxy.aclose() if self._egress_proxy is not None else None,
@@ -458,8 +477,10 @@ class PooledCodexClient:
         next call, so the rotation is transparent.
         """
         try:
-            while True:
+            while not self._stop_event.is_set():
                 self._poll_wake.clear()
+                if self._stop_event.is_set():
+                    return
                 # Wake ~10 min before expiry (min 60s), or a fixed cadence when
                 # the lease has no usable expiry (codex api-key tokens have none)
                 # — shared with the CLI + claude SDK so the three schedulers
@@ -473,6 +494,8 @@ class PooledCodexClient:
                     await asyncio.wait_for(self._poll_wake.wait(), timeout=sleep_s)
                 except asyncio.TimeoutError:
                     woke_early = False
+                if self._stop_event.is_set():
+                    return
                 if woke_early:
                     continue
 
@@ -557,6 +580,7 @@ class PooledCodexClient:
             on_unhealthy=self._on_unhealthy,
             on_healthy=self._on_healthy,
             interval_s=self._health_interval_s,
+            stop_event=self._stop_event,
         )
         try:
             await watcher.run()
@@ -591,8 +615,10 @@ class PooledCodexClient:
         self._key_rejected = True
         log.error("API key rejected by the pool (%s) — stopping lease "
                   "maintenance", status)
-        for t in tasks:
-            t.cancel()
+        self._stop_event.set()
+        self._poll_wake.set()
+        if self._heartbeat_task is not None and not self._heartbeat_task.done():
+            self._heartbeat_task.cancel()
 
     async def _sync_egress_proxy(self) -> None:
         use_egress = _egress_proxy.require_egress_or_raise(

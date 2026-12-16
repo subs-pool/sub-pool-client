@@ -221,6 +221,9 @@ class PooledClient(ClaudeSDKClient):
         # expiry — otherwise a swap to a shorter-lived token could expire
         # unnoticed mid-sleep.
         self._poll_wake = asyncio.Event()
+        # Cooperative shutdown signal for background HTTP loops so exiting
+        # never hard-cancels an in-flight `httpx` call on a caller-shared pool.
+        self._stop_event = asyncio.Event()
 
     # ============================================================ lifecycle
     async def __aenter__(self) -> "PooledClient":
@@ -274,9 +277,18 @@ class PooledClient(ClaudeSDKClient):
             explicit_settings=self._explicit_settings,
         )
         if config_err:
+            if self._owned_http:
+                with contextlib.suppress(Exception):
+                    await self._http.aclose()
             raise PoolError("ConfigConflict", config_err)
 
-        await self._join_or_acquire_lease()
+        try:
+            await self._join_or_acquire_lease()
+        except BaseException:
+            if self._owned_http:
+                with contextlib.suppress(Exception):
+                    await self._http.aclose()
+            raise
 
         try:
             # Give each lease its own isolated CLAUDE_CONFIG_DIR subdirectory under
@@ -311,6 +323,9 @@ class PooledClient(ClaudeSDKClient):
                     await self._egress_proxy.aclose()
                 self._egress_proxy = None
             await asyncio.shield(self._leave_lease(None))
+            if self._owned_http:
+                with contextlib.suppress(Exception):
+                    await self._http.aclose()
             raise
 
         if self._is_poll_leader:
@@ -331,14 +346,26 @@ class PooledClient(ClaudeSDKClient):
             self._health_task = asyncio.create_task(self._health_loop())
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
-        for attr in ("_poll_task", "_health_task", "_heartbeat_task"):
+        # Signal background HTTP loops to stop cooperatively so exiting does
+        # not cancel in-flight `httpcore` requests on a caller-shared client.
+        self._stop_event.set()
+        self._poll_wake.set()
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._heartbeat_task
+            self._heartbeat_task = None
+        for attr in ("_poll_task", "_health_task"):
             t = getattr(self, attr, None)
             if t is not None:
-                t.cancel()
-                try:
-                    await t
-                except (asyncio.CancelledError, Exception):
-                    pass
+                if not t.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(t), timeout=2.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                        if not t.done():
+                            t.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await t
                 setattr(self, attr, None)
 
         if self._sdk_inited:
@@ -791,8 +818,10 @@ class PooledClient(ClaudeSDKClient):
         best-effort fallback for when the pool can't be reached.
         """
         try:
-            while True:
+            while not self._stop_event.is_set():
                 self._poll_wake.clear()
+                if self._stop_event.is_set():
+                    return
                 # Wake ~10 min before expiry (min 60s), or a fixed cadence when
                 # the lease has no usable expiry — shared with the CLI + codex
                 # so the three schedulers can't drift (see next_refresh_sleep).
@@ -805,6 +834,8 @@ class PooledClient(ClaudeSDKClient):
                     await asyncio.wait_for(self._poll_wake.wait(), timeout=sleep_s)
                 except asyncio.TimeoutError:
                     woke_early = False
+                if self._stop_event.is_set():
+                    return
                 if woke_early:
                     # Swap advanced self._token_expires_at; reschedule, don't
                     # burn a poll on the freshly-written token.
@@ -931,6 +962,7 @@ class PooledClient(ClaudeSDKClient):
             on_unhealthy=self._on_unhealthy,
             on_healthy=self._on_healthy,
             interval_s=self._health_interval_s,
+            stop_event=self._stop_event,
         )
         try:
             await watcher.run()
@@ -965,8 +997,10 @@ class PooledClient(ClaudeSDKClient):
         self._key_rejected = True
         log.error("API key rejected by the pool (%s) — stopping lease "
                   "maintenance", status)
-        for t in tasks:
-            t.cancel()
+        self._stop_event.set()
+        self._poll_wake.set()
+        if self._heartbeat_task is not None and not self._heartbeat_task.done():
+            self._heartbeat_task.cancel()
 
     async def _on_healthy(self, health: dict) -> None:
         """The account is fine, but the pool may have rotated its token —
@@ -1018,10 +1052,11 @@ class PooledClient(ClaudeSDKClient):
                 "is disabled (allow_account_swap=False / %s) — stopping session",
                 self._lease_id, self._lease_account, reason, NO_SWAP_ENV_VAR,
             )
+        self._stop_event.set()
+        self._poll_wake.set()
         current = asyncio.current_task()
-        for t in (self._poll_task, self._health_task, self._heartbeat_task):
-            if t is not None and t is not current:
-                t.cancel()
+        if self._heartbeat_task is not None and self._heartbeat_task is not current:
+            self._heartbeat_task.cancel()
         if self._sdk_inited:
             with contextlib.suppress(Exception):
                 await self.interrupt()
