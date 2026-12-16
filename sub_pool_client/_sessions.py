@@ -817,6 +817,7 @@ def build_bundle(s: Session, kind: str, repo: RepoInfo | None, workdir: Path) ->
         "repo": {"remote": (repo.remote if repo else "") or (end_meta or {}).get("remote") or "",
                  "head_start": head_start, "head_end": head_end,
                  "branch": s.branch or (repo.branch if repo else "")},
+        "cwd": s.cwd[:512] if s.cwd else "",
         "cwd_name": Path(s.cwd).name if s.cwd else "",
         "started_at": s.started_at, "ended_at": s.ended_at,
         "models": s.models, "message_count": s.message_count,
