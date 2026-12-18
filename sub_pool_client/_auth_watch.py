@@ -89,6 +89,7 @@ MAX_LINE_BYTES = 1 << 20
 _AUTH_STATUSES = (401, 403)
 _AUTH_CODES = frozenset({
     "authentication_failed",
+    "authentication_error",
     "invalid_grant",
     "unauthorized",
     "not_authenticated",
@@ -105,6 +106,14 @@ _AUTH_LITERALS = (
     "oauth access token has been revoked",
     "authentication_failed",
     "invalid_grant",
+)
+
+# Extra phrases matched ONLY inside structured CLI error envelopes
+# (`type=="result"` with `is_error==True`, or `assistant` with
+# `isApiErrorMessage==True`), never on plain stdout or normal model output.
+_STRUCTURED_AUTH_LITERALS = _AUTH_LITERALS + (
+    "authentication_error",
+    "failed to authenticate",
 )
 
 # stream-json message types that carry model / caller content rather than
@@ -131,6 +140,51 @@ def _walk_for_auth(node: Any, depth: int = 0) -> bool:
     if isinstance(node, list):
         return any(_walk_for_auth(v, depth + 1) for v in node[:64])
     return False
+
+
+def _extract_structured_error_text(payload: dict) -> str | None:
+    """Extract the error text from structured Claude CLI error envelopes.
+
+    Covers `--output-format json` / `stream-json` terminal errors
+    (`{"type":"result","is_error":true,"result":"..."}`) and synthetic API
+    error assistant events (`{"type":"assistant","isApiErrorMessage":true,...}`).
+    Normal model/user messages return None.
+    """
+    kind = payload.get("type")
+    if kind == "result" and payload.get("is_error") is True:
+        res = payload.get("result")
+        return res if isinstance(res, str) else None
+    if kind == "assistant" and payload.get("isApiErrorMessage") is True:
+        msg = payload.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                b.get("text", "")
+                for b in content
+                if isinstance(b, dict) and isinstance(b.get("text"), str)
+            ]
+            if parts:
+                return "\n".join(parts)
+    return None
+
+
+def is_terminal_auth_error_line(line: str) -> bool:
+    """True when `line` is a terminal JSON result envelope (`type=="result"`,
+    `is_error==True`) representing a failed headless CLI invocation."""
+    text = line.strip()
+    if not text.startswith("{"):
+        return False
+    try:
+        payload = json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("type") == "result"
+        and payload.get("is_error") is True
+    )
 
 
 def looks_like_auth_failure(line: str) -> bool:
@@ -163,6 +217,11 @@ def looks_like_auth_failure(line: str) -> bool:
         if text[0] in "{[":
             payload = json.loads(text)
             if isinstance(payload, dict):
+                err_text = _extract_structured_error_text(payload)
+                if err_text is not None:
+                    err_low = err_text.lower().replace("’", "'")
+                    if any(lit in err_low for lit in _STRUCTURED_AUTH_LITERALS):
+                        return True
                 kind = payload.get("type")
                 if isinstance(kind, str) and kind.lower() in _CONTENT_TYPES:
                     # Model / caller content. An assistant message that

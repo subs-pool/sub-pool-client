@@ -3182,6 +3182,11 @@ async def run_session(
                 pumps: list[asyncio.Task] = []
                 last_quota_hit: str | None = None
                 quota_reported: set[str] = set()
+                last_blocked_hit: tuple[str, str, str] | None = None
+                blocked_reported: set[str] = set()
+                last_auth_hit: tuple[str, str] | None = None
+                last_auth_terminal: bool = False
+                auth_reported: set[str] = set()
                 if guard is not None:
                     aux.append(asyncio.create_task(
                         guard.run(), name=f"sp-{provider.name}-credguard",
@@ -3219,16 +3224,32 @@ async def run_session(
                         name=f"sp-{provider.name}-tui-transcript-watch",
                     ))
                 if watch_output:
+                    async def _auth_refresh() -> bool:
+                        nonlocal last_auth_hit, last_auth_terminal
+                        old_lease_id = current["lease"]["lease_id"]
+                        old_token = current["lease"].get("access_token")
+                        ok = await _refresh_now()
+                        if ok and (
+                            current["lease"]["lease_id"] != old_lease_id
+                            or (old_token and current["lease"].get("access_token") != old_token)
+                        ):
+                            # A fresh token actually landed; clear any prior
+                            # auth hit so a later unrelated non-zero exit
+                            # won't falsely report 401 on this lease.
+                            last_auth_hit = None
+                            last_auth_terminal = False
+                        return ok
+
                     async def _auth_report(code: str, message: str) -> None:
-                        await pool.report_error(
-                            current["lease"]["lease_id"], code, message,
-                        )
+                        lid = current["lease"]["lease_id"]
+                        await pool.report_error(lid, code, message)
+                        auth_reported.add(lid)
 
                     async def _auth_swap(reason: str) -> bool:
                         return bool(await on_swap_needed({"reason": reason}))
 
                     recovery = _auth_watch.AuthRecovery(
-                        refresh=_refresh_now,
+                        refresh=_auth_refresh,
                         report_error=_auth_report,
                         swap=_auth_swap,
                         verbose=verbose,
@@ -3237,20 +3258,33 @@ async def run_session(
                     blocked_hits: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=1)
 
                     def _on_line(line: str) -> None:
-                        nonlocal observed_sid
+                        nonlocal observed_sid, last_blocked_hit, last_auth_hit, last_auth_terminal
                         if cold_swap_active:
                             sid = extract_session_id_from_line(line)
                             if sid is not None:
                                 observed_sid = sid
+                        blocked: str | None = None
                         if provider.account_blocked is not None:
                             try:
                                 blocked = provider.account_blocked(line)
                             except Exception:  # noqa: BLE001
                                 blocked = None
                             if blocked:
+                                last_blocked_hit = (
+                                    current["lease"]["lease_id"], blocked, line,
+                                )
                                 with suppress(asyncio.QueueFull):
                                     blocked_hits.put_nowait((blocked, line))
-                        if _auth_watch.looks_like_auth_failure(line):
+                        if not blocked and _auth_watch.looks_like_auth_failure(line):
+                            lid = current["lease"]["lease_id"]
+                            same_lease = (
+                                last_auth_hit is not None and last_auth_hit[0] == lid
+                            )
+                            last_auth_hit = (lid, line)
+                            last_auth_terminal = (
+                                (last_auth_terminal and same_lease)
+                                or _auth_watch.is_terminal_auth_error_line(line)
+                            )
                             slog.event("auth_signal", sample=_session_log.sample(line))
                             with suppress(asyncio.QueueFull):
                                 signals.put_nowait(line)
@@ -3279,19 +3313,21 @@ async def run_session(
                     aux.append(maintenance[-1])
 
                     async def _report_blocked() -> None:
-                        reported: set[str] = set()
+                        seen: set[str] = set()
                         while True:
                             code, line = await blocked_hits.get()
                             lease_id = current["lease"]["lease_id"]
-                            if lease_id in reported:
+                            if lease_id in seen or lease_id in blocked_reported:
                                 continue
-                            reported.add(lease_id)
+                            seen.add(lease_id)
                             slog.event("account_blocked", code=code,
                                        sample=_session_log.sample(line))
                             try:
                                 await pool.report_error(lease_id, code, line.strip()[:500])
                             except Exception as e:  # noqa: BLE001
                                 log.warning("blocked-account report failed: %s", e)
+                            else:
+                                blocked_reported.add(lease_id)
                             why = ("verification required" if code == ACCOUNT_VERIFICATION_CODE
                                    else "its organization turned off subscription access")
                             await on_swap_needed({
@@ -3394,12 +3430,43 @@ async def run_session(
                                 asyncio.gather(*pumps, return_exceptions=True),
                                 timeout=5.0,
                             )
-                    # If the child exited right after printing a quota/429 error
-                    # (common in scripted `sp-claude -p`), `_report_quota` may
-                    # not have run before `finally` cancels `aux`. Handle the
-                    # report and cold-swap synchronously here so fast-exiting
-                    # runs still recover cleanly onto a healthy account.
+                    # If the child exited right after printing a blocked-account,
+                    # quota/429, or 401 auth error (common in scripted
+                    # `sp-claude -p`), the async watchers (`_report_blocked`,
+                    # `_report_quota`, `_consume_signals`) may not have reported
+                    # before `finally` cancels `aux` — or `AuthRecovery` may
+                    # have paused on a cached same-token refresh while the
+                    # child exited non-zero. Drain synchronously here so dead
+                    # accounts are immediately cooled/probed and cold-swap can
+                    # recover cleanly onto a healthy account.
                     if (
+                        last_blocked_hit is not None
+                        and (exit_code != 0 or last_blocked_hit[2].lstrip().startswith("{"))
+                    ):
+                        hit_lease_id, blocked_code, blocked_line = last_blocked_hit
+                        lease_id = current["lease"]["lease_id"]
+                        if hit_lease_id == lease_id:
+                            if lease_id not in blocked_reported:
+                                slog.event("account_blocked", code=blocked_code,
+                                           sample=_session_log.sample(blocked_line))
+                                try:
+                                    await pool.report_error(
+                                        lease_id, blocked_code, blocked_line.strip()[:500],
+                                    )
+                                except Exception as e:  # noqa: BLE001
+                                    log.warning("blocked-account report failed: %s", e)
+                                else:
+                                    blocked_reported.add(lease_id)
+                            if cold_swap_active and pending_cold_lease_outer is None:
+                                why = (
+                                    "verification required"
+                                    if blocked_code == ACCOUNT_VERIFICATION_CODE
+                                    else "its organization turned off subscription access"
+                                )
+                                await on_swap_needed({
+                                    "reason": f"upstream blocked the account ({why})",
+                                })
+                    elif (
                         last_quota_hit is not None
                         and (exit_code != 0 or last_quota_hit.lstrip().startswith("{"))
                     ):
@@ -3419,6 +3486,28 @@ async def run_session(
                                            sample=_session_log.sample(last_quota_hit))
                         if cold_swap_active and pending_cold_lease_outer is None:
                             await on_swap_needed({"reason": "upstream quota exhausted"})
+                    elif (
+                        last_auth_hit is not None
+                        and (exit_code != 0 or last_auth_terminal)
+                    ):
+                        hit_lease_id, auth_line = last_auth_hit
+                        lease_id = current["lease"]["lease_id"]
+                        if hit_lease_id == lease_id:
+                            if lease_id not in auth_reported:
+                                try:
+                                    await pool.report_error(
+                                        lease_id, "401", auth_line.strip()[:500],
+                                    )
+                                except Exception as e:  # noqa: BLE001
+                                    log.warning("auth error report failed: %s", e)
+                                    slog.event("auth_error_reported", result="failed",
+                                               **_session_log.error_fields(e))
+                                else:
+                                    auth_reported.add(lease_id)
+                                    slog.event("auth_error_reported", result="ok",
+                                               sample=_session_log.sample(auth_line))
+                            if cold_swap_active and pending_cold_lease_outer is None:
+                                await on_swap_needed({"reason": "upstream auth failure"})
                     if meter is not None:
                         usage = await _usage.collect(meter.total)
                         if verbose and usage is not None:
